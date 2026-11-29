@@ -12,13 +12,14 @@ x-collector: &collector
   mem_limit: 192m
   cpus: 0.25
   restart: "no"
-  tmpfs: [/tmp:rw,noexec,nosuid,nodev,size=16m]
+  tmpfs: ["/tmp:rw,noexec,nosuid,nodev,size=16m"]
   command: [python, -B, -m, app.snapshot_runtime, --approved-synthetic, --settings, /run/collector-config/settings.json]
 services:
   backend:
     mem_limit: 384m
     cpus: 0.5
-    group_add: ["${MEMBER_A_GID:?A専用GID}", "${MEMBER_B_GID:?B専用GID}"]
+    # stage10.yamlのA/B接続groupを継承する。同じgroup_addを再追加すると
+    # Composeのmergeで重複し、版によっては構成の検証段階で拒否される。
     volumes:
       - type: bind
         source: ${COLLECTOR_A_SOCKET_DIR:?新規収集AのUDS親}
@@ -38,7 +39,7 @@ services:
     read_only: true
     # 任意の非root UIDでもimage既定の/var/run所有者に依存しない。
     command: [postgres, -c, unix_socket_directories=/tmp]
-    tmpfs: [/tmp:rw,noexec,nosuid,nodev,size=64m]
+    tmpfs: ["/tmp:rw,noexec,nosuid,nodev,size=64m"]
     shm_size: 128m
   workspace-a:
     mem_limit: 192m

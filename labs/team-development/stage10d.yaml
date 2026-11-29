@@ -20,3 +20,6 @@ services:
     image: postgres:16.16-alpine@sha256:9d9e487c1bd6413c52ccb3c02f46c8e37fa1e1d1a32a84519eb4e68d0ad1da30
   gateway:
     image: ${STAGE10_GATEWAY_IMAGE:?承認済みnginxの固定sha256参照}
+  session-gateway:
+    # connectedの設置先と一致させる。従来stage10.yaml単独のsettings.jsonは変更しない。
+    command: [python, -B, -m, app.editor_socket_gateway, --settings, /run/workspace-config/socket-gateway.json, --approved-isolated]

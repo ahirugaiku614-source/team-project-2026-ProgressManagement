@@ -10,7 +10,7 @@ x-manager: &manager
   mem_limit: 512m
   cpus: 1.0
   network_mode: none
-  tmpfs: [/tmp:rw,noexec,nosuid,nodev,size=32m]
+  tmpfs: ["/tmp:rw,noexec,nosuid,nodev,size=32m"]
 services:
   backend:
     command: [uvicorn, app.stage10_asgi:app, --host, "0.0.0.0", --port, "8000", --no-access-log]
