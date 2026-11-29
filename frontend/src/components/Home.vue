@@ -39,6 +39,11 @@
         <span class="small-text">参加中のプロジェクトを確認</span>
       </button>
 
+      <button class="project-list-button" @click="goToRegistration">
+        <span>チーム・プロジェクト追加</span>
+        <span class="small-text">新規作成・既存チームへの参加</span>
+      </button>
+
       <!-- エディタ -->
       <button
         class="editor-button"
@@ -289,6 +294,10 @@ function goToCodeSharing() {
   router.push("/CodeSharing");
 }
 
+
+function goToRegistration() {
+  router.push({ name: 'ProjectRegister', query: { mode: 'add' } });
+}
 
 // スケジュール画面へ移動
 function goToSchedule() {

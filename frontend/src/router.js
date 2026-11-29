@@ -1,3 +1,4 @@
+
 import { createRouter, createWebHistory } from 'vue-router'
 import { onAuthStateChanged } from 'firebase/auth'
 import { auth } from './firebase'
@@ -147,14 +148,17 @@ router.beforeEach(async (to) => {
     // プロジェクト登録済み
     if (hasProjects) {
       if (to.name === 'ProjectRegister') {
-        return { name: 'Home' }
+        if (to.query.mode !== 'add') return { name: 'Home' }
+        if (to.query.checkError === '1') {
+          return { name: 'ProjectRegister', query: { mode: 'add' }, replace: true }
+        }
       }
 
       return true
     }
 
     // 正常に確認でき、プロジェクトが存在しない
-    if (to.name !== 'ProjectRegister') {
+    if (to.name !== 'ProjectRegister' || to.query.mode === 'add') {
       return { name: 'ProjectRegister' }
     }
 
@@ -185,7 +189,7 @@ router.beforeEach(async (to) => {
     ) {
       return {
         name: 'ProjectRegister',
-        query: { checkError: '1' },
+        query: { ...(to.name === 'ProjectRegister' && to.query.mode === 'add' ? { mode: 'add' } : {}), checkError: '1' },
         replace: true
       }
     }

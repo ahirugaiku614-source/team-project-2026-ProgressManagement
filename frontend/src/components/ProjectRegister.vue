@@ -1,8 +1,7 @@
-
 <template>
   <div class="register-container">
     <div class="register-card">
-      <h1>チーム・プロジェクト登録</h1>
+      <h1>{{ isAdditional ? 'チーム・プロジェクト追加登録' : 'チーム・プロジェクト登録' }}</h1>
 
       <p class="description">
         チームを作成するか、招待コードで既存のチームに参加してください。
@@ -249,6 +248,11 @@
         {{ errorMessage }}
       </p>
 
+      <button v-if="isAdditional" type="button" class="retry-button"
+        :disabled="isLoading || isChecking" @click="router.replace('/')">
+        ホームへ戻る
+      </button>
+
       <p class="note">
         ※ プロジェクトを登録するとホーム画面へ移動します。
       </p>
@@ -284,6 +288,7 @@ import {
 const router = useRouter()
 const route = useRoute()
 
+const isAdditional = computed(() => route.query.mode === 'add')
 const mode = ref('create')
 
 const teamName = ref('')
@@ -626,7 +631,7 @@ async function retryCheck() {
 
     assertSession(session)
 
-    if (hasProjects) {
+    if (hasProjects && !isAdditional.value) {
       await router.replace('/')
       return
     }
@@ -640,7 +645,7 @@ async function retryCheck() {
     assertSession(session)
 
     if (route.query.checkError === '1') {
-      await router.replace({ name: 'ProjectRegister' })
+      await router.replace({ name: 'ProjectRegister', query: isAdditional.value ? { mode: 'add' } : {} })
     }
 
     assertSession(session)
