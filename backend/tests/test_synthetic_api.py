@@ -79,6 +79,14 @@ class SyntheticAPITests(unittest.TestCase):
         self.assertEqual(response.headers['X-Stage10-Environment'],'synthetic-only')
         self.assertEqual(response.headers['Cache-Control'],'no-store')
 
+    def test_native_routes_use_task_environment_instead_of_legacy_editor(self):
+        # 製品ASGIの実routeを確認する。旧editorへ架空の成功応答を追加しない。
+        paths=self.app.openapi()['paths']
+        self.assertIn('/api/teams/{team_id}/projects/{project_id}/tasks/{task_id}/work-bases/environment',paths)
+        team=self.receipt['team_id'];project=self.receipt['project_id']
+        response=self.client.get(f'/api/teams/{team}/projects/{project}/editor',headers=self.login())
+        self.assertEqual(response.status_code,404)
+
     def test_other_members_task_is_forbidden(self):
         team=self.receipt['team_id'];project=self.receipt['project_id'];task=self.receipt['members']['B']['task_id']
         response=self.client.post(f'/api/teams/{team}/projects/{project}/tasks/{task}/submission-permits',

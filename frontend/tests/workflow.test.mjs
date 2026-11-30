@@ -42,6 +42,7 @@ function fixture({ override, session = true, storage = memory(), clock = () => D
     if (path.endsWith('/work-bases/current')) return { basis: { id: BID, state: 'ACTIVE' } }
     if (path.endsWith('/work-bases')) return { id: BID, state: 'ACTIVE' }
     if (path.endsWith('/editor')) return { state: 'UNAVAILABLE', launch_enabled: false }
+    if (path.endsWith('/work-bases/environment')) return { state: 'UNAVAILABLE', launch_enabled: false, prepare_enabled: false }
     if (path.endsWith('/integration')) return null
     if (path.endsWith('/diff')) return structuredClone(diff)
     if (/\/change-requests\/\d+$/.test(path)) return structuredClone(row)

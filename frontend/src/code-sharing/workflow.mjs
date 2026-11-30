@@ -127,7 +127,9 @@ export function createWorkflow({ request, state = initialState(), storage = null
     const e = epoch, work = ++workEpoch; s.loading = true
     try {
       const base = taskPath()
-      const [current, environment] = await Promise.all([get(base + '/work-bases/current'), get(projectPath() + '/editor')])
+      // 作業基準と同じTaskの環境APIを読む。native入口に存在しない旧個人editorへ
+      // 依存すると404で基準まで破棄され、準備後に編集・提出へ進めなくなる。
+      const [current, environment] = await Promise.all([get(base + '/work-bases/current'), get(base + '/work-bases/environment')])
       if (e !== epoch || work !== workEpoch) return
       if (s.basis?.id !== current.basis?.id) {
         // 新世代へ旧session・確認ID・接続リンクを持ち越さない。旧環境自体は削除しない。

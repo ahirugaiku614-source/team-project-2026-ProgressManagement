@@ -1,5 +1,12 @@
 # Stage 10-E更新：合成認証を用いた実機MVPの引き渡し
 
+## 2026-11-30：native作業基準取得のP1修正版を使う場合
+
+新しい正式成果物は `stage11p1-release-01.zip`、付属記録は `stage11p1-release-01.json`。
+今回の再開点・再利用判定・停止条件は、同梱 `docs/team-development-stage11-p1.md` を先に読む。
+以下のStage10Eの説明・ファイル名は旧リリースの記録として保持する。旧ZIPを上書きしない。
+新成果物は確定commitのGit blobと全対象ファイルを照合する。PR #23の登録・統合変更は含めない。
+
 この手順の展開・配置・起動はUbuntu担当AIが別途承認後に実行する。Codexの引き渡し作業はcommit・push・新規受信領域への転送までで、サービスを起動しない。実施したcommitと転送ハッシュは付属の `stage10e-release-01.json` と作業報告を参照する。runcは合成専用であり、実利用者へ公開しない。PR #21・#23、既存A/Bデモ、旧volume、旧DB data、旧source、旧layoutを削除・上書きしない。
 
 ## 入口と信頼境界
