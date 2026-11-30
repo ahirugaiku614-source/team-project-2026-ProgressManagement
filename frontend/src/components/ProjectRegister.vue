@@ -274,7 +274,6 @@ import { onAuthStateChanged } from 'firebase/auth'
 import { auth } from '../firebase'
 
 import {
-  API_BASE_URL,
   apiRequest
 } from '../services/api'
 
@@ -282,7 +281,8 @@ import {
   checkUserHasProjects,
   clearProjectStatusCache,
   getUserTeams,
-  getTeamProjects
+  getTeamProjects,
+  registrationStorageKey
 } from '../services/projectSetup'
 
 const router = useRouter()
@@ -394,11 +394,7 @@ function assertSession(session) {
 
 // API接続先とユーザーごとに操作情報を分離
 function storageKey(user) {
-  return [
-    'team-project-registration-v1',
-    API_BASE_URL || window.location.origin,
-    user.uid
-  ].join(':')
+  return registrationStorageKey(user)
 }
 
 // UUID形式の操作IDを生成
@@ -631,7 +627,7 @@ async function retryCheck() {
 
     assertSession(session)
 
-    if (hasProjects && !isAdditional.value) {
+    if (hasProjects && !isAdditional.value && !readOperation(session)) {
       await router.replace('/')
       return
     }
@@ -742,6 +738,7 @@ async function createProject(session) {
 
     operation = {
       mode: mode.value,
+      initialRegistration: !isAdditional.value,
       teamKey: createRequestKey(),
       projectKey: createRequestKey(),
 

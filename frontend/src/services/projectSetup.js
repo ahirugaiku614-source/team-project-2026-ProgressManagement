@@ -1,5 +1,36 @@
 import { auth } from '../firebase'
-import { apiRequest } from './api'
+import { API_BASE_URL, apiRequest } from './api'
+
+// API接続先とユーザーごとに登録情報を分離
+export function registrationStorageKey(user) {
+  return [
+    'team-project-registration-v1',
+    API_BASE_URL || window.location.origin,
+    user.uid
+  ].join(':')
+}
+
+// 未完了の登録情報が存在するか確認
+export function hasPendingRegistration(user) {
+  return localStorage.getItem(
+    registrationStorageKey(user)
+  ) !== null
+}
+
+// 初回登録の未完了情報が存在するか確認
+export function hasPendingInitialRegistration(user) {
+  const raw = localStorage.getItem(
+    registrationStorageKey(user)
+  )
+
+  if (raw === null) return false
+
+  try {
+    return JSON.parse(raw)?.initialRegistration === true
+  } catch {
+    return false
+  }
+}
 
 // 認証状態や登録状況の変更を検出するための世代番号
 let statusVersion = 0
@@ -10,7 +41,9 @@ function assertCurrentUser(user, version) {
     auth.currentUser?.uid !== user.uid ||
     version !== statusVersion
   ) {
-    throw new Error('ログイン状態または登録状況が変更されました。')
+    throw new Error(
+      'ログイン状態または登録状況が変更されました。'
+    )
   }
 }
 
@@ -21,7 +54,11 @@ function validateList(data, label) {
   }
 
   for (const item of data) {
-    if (!item || !Number.isSafeInteger(item.id) || item.id <= 0) {
+    if (
+      !item ||
+      !Number.isSafeInteger(item.id) ||
+      item.id <= 0
+    ) {
       throw new Error(`${label}のIDが不正です。`)
     }
   }
@@ -30,7 +67,9 @@ function validateList(data, label) {
 }
 
 // ログインユーザーの所属チームを取得する
-export async function getUserTeams(user = auth.currentUser) {
+export async function getUserTeams(
+  user = auth.currentUser
+) {
   if (!user) {
     throw new Error('ログイン情報を確認できません。')
   }
@@ -38,7 +77,11 @@ export async function getUserTeams(user = auth.currentUser) {
   // PostgreSQLにユーザー情報を同期
   await apiRequest('/api/me', {}, user)
 
-  const teams = await apiRequest('/api/teams', {}, user)
+  const teams = await apiRequest(
+    '/api/teams',
+    {},
+    user
+  )
 
   return validateList(teams, 'チーム一覧')
 }
@@ -48,7 +91,10 @@ export async function getTeamProjects(
   teamId,
   user = auth.currentUser
 ) {
-  if (!Number.isSafeInteger(teamId) || teamId <= 0) {
+  if (
+    !Number.isSafeInteger(teamId) ||
+    teamId <= 0
+  ) {
     throw new Error('チームIDが不正です。')
   }
 
@@ -58,7 +104,10 @@ export async function getTeamProjects(
     user
   )
 
-  return validateList(projects, 'プロジェクト一覧')
+  return validateList(
+    projects,
+    'プロジェクト一覧'
+  )
 }
 
 // ログインユーザーにプロジェクトが登録されているか確認
@@ -78,7 +127,10 @@ export async function checkUserHasProjects(user) {
 
   // 各チームのプロジェクトを確認
   for (const team of teams) {
-    const projects = await getTeamProjects(team.id, user)
+    const projects = await getTeamProjects(
+      team.id,
+      user
+    )
 
     assertCurrentUser(user, version)
 
@@ -93,7 +145,6 @@ export async function checkUserHasProjects(user) {
   return false
 }
 
-// 既存の呼び出し元との互換性を維持する
 // 古い確認処理の結果を無効化する
 export function clearProjectStatusCache() {
   statusVersion += 1
