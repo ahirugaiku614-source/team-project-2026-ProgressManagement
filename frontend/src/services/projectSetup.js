@@ -1,3 +1,4 @@
+
 import { auth } from '../firebase'
 import { API_BASE_URL, apiRequest } from './api'
 
@@ -10,26 +11,190 @@ export function registrationStorageKey(user) {
   ].join(':')
 }
 
-// 未完了の登録情報が存在するか確認
-export function hasPendingRegistration(user) {
-  return localStorage.getItem(
-    registrationStorageKey(user)
-  ) !== null
+// UUID形式の操作IDを確認
+const uuidPattern =
+  /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i
+
+function isValidRequestKey(value) {
+  return (
+    typeof value === 'string' &&
+    uuidPattern.test(value)
+  )
 }
 
-// 初回登録の未完了情報が存在するか確認
-export function hasPendingInitialRegistration(user) {
-  const raw = localStorage.getItem(
-    registrationStorageKey(user)
+// 有効なIDか確認
+function isValidId(value) {
+  return (
+    Number.isSafeInteger(value) &&
+    value > 0
   )
+}
 
-  if (raw === null) return false
+// 登録名の妥当性を確認
+function isValidName(value) {
+  return (
+    typeof value === 'string' &&
+    value.trim().length > 0 &&
+    value.length <= 100
+  )
+}
+
+// 保存済み登録情報の共通検証
+// この関数では保存情報の変更・削除を行わない
+export function inspectRegistration(user) {
+  if (!user?.uid) {
+    return {
+      status: 'unavailable',
+      operation: null,
+      reason: 'ログイン情報を確認できません。'
+    }
+  }
+
+  let raw
 
   try {
-    return JSON.parse(raw)?.initialRegistration === true
+    raw = localStorage.getItem(
+      registrationStorageKey(user)
+    )
   } catch {
-    return false
+    return {
+      status: 'unavailable',
+      operation: null,
+      reason: '保存済みの登録情報を読み取れません。'
+    }
   }
+
+  if (raw === null) {
+    return {
+      status: 'none',
+      operation: null,
+      reason: ''
+    }
+  }
+
+  const invalid = (reason) => ({
+    status: 'invalid',
+    operation: null,
+    reason
+  })
+
+  let operation
+
+  try {
+    operation = JSON.parse(raw)
+  } catch {
+    return invalid(
+      '保存済みの登録情報のJSON形式が不正です。'
+    )
+  }
+
+  if (
+    !operation ||
+    typeof operation !== 'object' ||
+    Array.isArray(operation)
+  ) {
+    return invalid(
+      '保存済みの登録情報の形式が不正です。'
+    )
+  }
+
+  // initialRegistrationが存在しない旧形式は許容する
+  if (
+    Object.prototype.hasOwnProperty.call(
+      operation,
+      'initialRegistration'
+    ) &&
+    typeof operation.initialRegistration !== 'boolean'
+  ) {
+    return invalid(
+      '初回登録の識別情報が不正です。'
+    )
+  }
+
+  if (!['create', 'join'].includes(operation.mode)) {
+    return invalid(
+      '保存済みの登録方法が不正です。'
+    )
+  }
+
+  if (!isValidRequestKey(operation.projectKey)) {
+    return invalid(
+      '保存済みのプロジェクト操作IDが不正です。'
+    )
+  }
+
+  if (!isValidName(operation.projectName)) {
+    return invalid(
+      '保存済みのプロジェクト名が不正です。'
+    )
+  }
+
+  if (typeof operation.projectDescription !== 'string') {
+    return invalid(
+      '保存済みのプロジェクト説明が不正です。'
+    )
+  }
+
+  if (operation.mode === 'create') {
+    if (!isValidRequestKey(operation.teamKey)) {
+      return invalid(
+        '保存済みのチーム操作IDが不正です。'
+      )
+    }
+
+    if (!isValidName(operation.teamName)) {
+      return invalid(
+        '保存済みのチーム名が不正です。'
+      )
+    }
+
+    if (typeof operation.teamDescription !== 'string') {
+      return invalid(
+        '保存済みのチーム説明が不正です。'
+      )
+    }
+  }
+
+  if (
+    operation.teamId !== null &&
+    !isValidId(operation.teamId)
+  ) {
+    return invalid(
+      '保存済みのチームIDが不正です。'
+    )
+  }
+
+  if (
+    operation.mode === 'join' &&
+    !isValidId(operation.teamId)
+  ) {
+    return invalid(
+      '参加済みチームの情報が不正です。'
+    )
+  }
+
+  return {
+    status: 'valid',
+    operation,
+    reason: '',
+    isLegacy:
+      typeof operation.initialRegistration === 'undefined'
+  }
+}
+
+// 正常な未完了登録情報が存在するか確認
+export function hasPendingRegistration(user) {
+  return inspectRegistration(user).status === 'valid'
+}
+
+// 正常な初回登録の未完了情報が存在するか確認
+export function hasPendingInitialRegistration(user) {
+  const result = inspectRegistration(user)
+
+  return (
+    result.status === 'valid' &&
+    result.operation.initialRegistration === true
+  )
 }
 
 // 認証状態や登録状況の変更を検出するための世代番号
@@ -120,12 +285,10 @@ export async function checkUserHasProjects(user) {
 
   assertCurrentUser(user, version)
 
-  // 所属チーム一覧を取得
   const teams = await getUserTeams(user)
 
   assertCurrentUser(user, version)
 
-  // 各チームのプロジェクトを確認
   for (const team of teams) {
     const projects = await getTeamProjects(
       team.id,

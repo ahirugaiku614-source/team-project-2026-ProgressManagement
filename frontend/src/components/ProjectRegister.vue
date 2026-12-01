@@ -25,7 +25,30 @@
         プロジェクト登録状況を確認しています...
       </p>
 
-      <div v-if="pendingOperation" class="success-message">
+      <div v-if="recoveryReason" class="error-message" role="alert">
+        <strong>保存済み登録情報を復元できません。</strong>
+        <p>{{ recoveryReason }}</p>
+        <p>元の登録情報は削除していません。重複登録を防ぐため登録を停止しています。</p>
+        <p v-if="!recoveryProjects.length">再確認してください。解決しない場合は、保存情報を消さず管理者に相談してください。</p>
+        <template v-if="recoveryProjects.length">
+          <label for="recovery-project">利用する既存プロジェクト</label>
+          <select id="recovery-project" v-model="recoverySelection" :disabled="isLoading || isChecking">
+            <option :value="null">選択してください</option>
+            <option v-for="item in recoveryProjects" :key="item.project.id" :value="item">
+              {{ item.team.name }} / {{ item.project.name }}
+            </option>
+          </select>
+          <button type="button" class="submit-button"
+            :disabled="!recoverySelection || isLoading || isChecking || checkError"
+            @click="escapeToProject">既存プロジェクトを利用してホームへ戻る</button>
+        </template>
+        <button type="button" class="retry-button" :disabled="isLoading || isChecking"
+          @click="retryCheck">登録状況を再確認する</button>
+        <button type="button" class="retry-button" :disabled="isLoading || isChecking"
+          @click="leaveRecovery">ログアウトする</button>
+      </div>
+
+      <div v-if="pendingOperation && !recoveryReason" class="success-message">
         前回の登録処理が残っています。
         同じ操作IDを使用して登録を再開します。
       </div>
@@ -248,7 +271,7 @@
         {{ errorMessage }}
       </p>
 
-      <button v-if="isAdditional" type="button" class="retry-button"
+      <button v-if="isAdditional && !recoveryReason" type="button" class="retry-button"
         :disabled="isLoading || isChecking" @click="router.replace('/')">
         ホームへ戻る
       </button>
@@ -270,7 +293,7 @@ import {
 } from 'vue'
 
 import { useRouter, useRoute } from 'vue-router'
-import { onAuthStateChanged } from 'firebase/auth'
+import { onAuthStateChanged, signOut } from 'firebase/auth'
 import { auth } from '../firebase'
 
 import {
@@ -282,7 +305,8 @@ import {
   clearProjectStatusCache,
   getUserTeams,
   getTeamProjects,
-  registrationStorageKey
+  registrationStorageKey,
+  inspectRegistration
 } from '../services/projectSetup'
 
 const router = useRouter()
@@ -314,6 +338,9 @@ const registrationAllowed = ref(false)
 const errorMessage = ref('')
 
 const pendingOperation = ref(null)
+const recoveryReason = ref('')
+const recoveryProjects = ref([])
+const recoverySelection = ref(null)
 
 let authVersion = 0
 let disposed = false
@@ -328,7 +355,8 @@ const blocked = computed(() => {
     isLoading.value ||
     isChecking.value ||
     checkError.value ||
-    !registrationAllowed.value
+    !registrationAllowed.value ||
+    !!recoveryReason.value
   )
 })
 
@@ -442,61 +470,10 @@ function removeOperation(session) {
 function readOperation(session) {
   assertSession(session)
 
-  const raw = localStorage.getItem(storageKey(session.user))
-
-  if (!raw) {
-    return null
-  }
-
-  let operation
-
-  try {
-    operation = JSON.parse(raw)
-  } catch {
-    throw new Error('保存済みの登録情報が不正です。')
-  }
-
-  const uuidPattern =
-    /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i
-
-  if (
-    !operation ||
-    !['create', 'join'].includes(operation.mode) ||
-    !uuidPattern.test(operation.projectKey || '') ||
-    typeof operation.projectName !== 'string' ||
-    !operation.projectName.trim() ||
-    typeof operation.projectDescription !== 'string'
-  ) {
-    throw new Error('保存済みの登録情報が不正です。')
-  }
-
-  if (
-    operation.mode === 'create' &&
-    (
-      !uuidPattern.test(operation.teamKey || '') ||
-      typeof operation.teamName !== 'string' ||
-      !operation.teamName.trim() ||
-      typeof operation.teamDescription !== 'string'
-    )
-  ) {
-    throw new Error('保存済みのチーム情報が不正です。')
-  }
-
-  if (
-    operation.teamId !== null &&
-    (
-      !Number.isSafeInteger(operation.teamId) ||
-      operation.teamId <= 0
-    )
-  ) {
-    throw new Error('保存済みのチームIDが不正です。')
-  }
-
-  if (operation.mode === 'join' && !operation.teamId) {
-    throw new Error('参加済みチームの情報が不正です。')
-  }
-
-  return operation
+  const result = inspectRegistration(session.user)
+  if (result.status === 'none') return null
+  if (result.status !== 'valid') throw new Error(result.reason)
+  return result.operation
 }
 
 // APIから返されたIDを確認
@@ -617,15 +594,45 @@ async function retryCheck() {
   registrationAllowed.value = false
   checkFailed.value = false
   errorMessage.value = ''
+  recoveryReason.value = ''
+  recoveryProjects.value = []
+  recoverySelection.value = null
+  pendingOperation.value = null
+  joinedTeam.value = null
+  projectsLoaded.value = false
 
   try {
     const session = getSession()
+    const saved = inspectRegistration(session.user)
+    if (saved.status === 'invalid' || saved.status === 'unavailable') {
+      recoveryReason.value = saved.reason
+    }
 
     clearProjectStatusCache()
 
     const hasProjects = await checkUserHasProjects(session.user)
 
     assertSession(session)
+
+    if (recoveryReason.value) {
+      if (hasProjects) {
+        const teams = await getUserTeams(session.user)
+        assertSession(session)
+        const choices = []
+        for (const team of teams) {
+          const projects = await getTeamProjects(team.id, session.user)
+          assertSession(session)
+          for (const project of projects) choices.push({ team, project })
+        }
+        recoveryProjects.value = choices
+      }
+      if (route.query.checkError === '1') {
+        await router.replace({ name: 'ProjectRegister', query: {
+          ...(isAdditional.value ? { mode: 'add' } : {}), recovery: '1'
+        } })
+      }
+      return
+    }
 
     if (hasProjects && !isAdditional.value && !readOperation(session)) {
       await router.replace('/')
@@ -656,6 +663,47 @@ async function retryCheck() {
   } finally {
     isLoading.value = false
     isChecking.value = false
+  }
+}
+
+// 破損情報は保持し、APIで再確認した既存Projectだけを利用する
+async function escapeToProject() {
+  if (!recoveryReason.value || !recoverySelection.value ||
+      isLoading.value || isChecking.value || checkError.value) return
+  isLoading.value = true
+  errorMessage.value = ''
+  try {
+    const session = getSession()
+    const choice = recoverySelection.value
+    const teams = await getUserTeams(session.user)
+    assertSession(session)
+    const team = teams.find(item => item.id === choice.team.id)
+    if (!team) throw new Error('チームへの所属を確認できません。')
+    const projects = await getTeamProjects(team.id, session.user)
+    assertSession(session)
+    const project = projects.find(item => item.id === choice.project.id)
+    if (!project) throw new Error('プロジェクトへの所属を確認できません。')
+    localStorage.setItem(`${storageKey(session.user)}:selected-project`,
+      JSON.stringify({ team_id: team.id, project_id: project.id }))
+    clearProjectStatusCache()
+    await router.replace('/')
+  } catch (error) {
+    recoveryProjects.value = []
+    recoverySelection.value = null
+    checkFailed.value = true
+    errorMessage.value = error.message
+  } finally {
+    isLoading.value = false
+  }
+}
+
+async function leaveRecovery() {
+  if (isLoading.value || isChecking.value) return
+  try {
+    await signOut(auth)
+    await router.replace('/login')
+  } catch (error) {
+    errorMessage.value = error.message
   }
 }
 
@@ -852,6 +900,16 @@ async function handleSubmit() {
   try {
     const session = getSession()
 
+    const saved = inspectRegistration(session.user)
+    if (saved.status === 'invalid' || saved.status === 'unavailable' ||
+        (saved.status === 'valid' && JSON.stringify(saved.operation) !== JSON.stringify(pendingOperation.value)) ||
+        (saved.status === 'none' && pendingOperation.value)) {
+      registrationAllowed.value = false
+      checkFailed.value = true
+      recoveryReason.value = saved.reason || '保存情報が変更されました。再確認してください。'
+      return
+    }
+
     if (pendingOperation.value) {
       await createProject(session)
       return
@@ -904,6 +962,9 @@ const unsubscribe = onAuthStateChanged(auth, user => {
   clearProjectStatusCache()
 
   pendingOperation.value = null
+  recoveryReason.value = ''
+  recoveryProjects.value = []
+  recoverySelection.value = null
   joinedTeam.value = null
   availableTeams.value = []
   existingProjects.value = []
