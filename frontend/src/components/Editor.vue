@@ -7,6 +7,7 @@
         <span class="current-file">
           {{ activeFile?.name ?? 'ファイル未選択' }}
         </span>
+        <a :href="sharingUrl">コード共有・レビューへ</a>
         <button
           @click="saveFile"
           :disabled="busy || !activeFile || !isDirty(activeFile)"
@@ -21,6 +22,8 @@
         </button>
       </div>
     </header>
+
+    <p class="status-message">このエディタの保存は変更提出ではありません。タスクのcode-server作業環境とは別の機能です。</p>
 
     <div class="editor-main">
       <aside class="file-sidebar">
@@ -120,10 +123,21 @@ import {
   onBeforeUnmount
 } from 'vue'
 
+import { useRoute } from 'vue-router'
 import { VueMonacoEditor } from '@guolao/vue-monaco-editor'
 
 // 共通API通信処理を使用
 import { apiRequest } from '../services/api'
+
+const currentRoute = useRoute()
+const sharingUrl = computed(() => {
+  const query = new URLSearchParams()
+  for (const name of ['team', 'project', 'task']) {
+    const value = currentRoute.query[name]
+    if (typeof value === 'string' && /^[1-9]\d*$/.test(value)) query.set(name, value)
+  }
+  return '/CodeSharing' + (query.size ? '?' + query : '')
+})
 
 const files = ref([])
 const activeFileId = ref(null)

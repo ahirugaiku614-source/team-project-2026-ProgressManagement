@@ -291,7 +291,7 @@ const members = ref([
 // プロジェクト一覧へ移動
 function goToCodeSharing() {
   console.log("プロジェクト一覧ボタンがクリックされました");
-  router.push("/CodeSharing");
+  router.push({ name: 'CodeSharing' });
 }
 
 
