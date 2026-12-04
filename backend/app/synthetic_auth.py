@@ -4,6 +4,7 @@
 SQLite台帳の欠落・破損・書込み異常は拒否し、利用者指定UIDを認証に使わない。
 """
 import base64
+from contextlib import contextmanager
 import copy
 import hashlib
 import hmac
@@ -79,7 +80,13 @@ CREATE TABLE attempts(account TEXT PRIMARY KEY, failures INTEGER NOT NULL, block
 
     def login(self,account,password):
         if account not in self.accounts or not isinstance(password,str) or len(password)>256:raise SyntheticAuthDenied()
-        now=int(self.clock());record=self.accounts[account];success=False
+        with self.connection() as db:
+            attempt=db.execute('SELECT blocked_until FROM attempts WHERE account=?',(account,)).fetchone()
+            if attempt and attempt[0]>int(self.clock()):raise SyntheticAuthDenied()
+        record=self.accounts[account]
+        expected=hashlib.pbkdf2_hmac('sha256',password.encode(),base64.b64decode(record['salt']),600000).hex()
+        success=hmac.compare_digest(expected,record['digest'])
+        now=int(self.clock())
         with self.connection() as db:
             # 試行回数の判定と更新を直列化する。再起動しても連続失敗を忘れず、
             # 別接続から同時に試して制限をすり抜けることを防ぐ。
@@ -87,8 +94,6 @@ CREATE TABLE attempts(account TEXT PRIMARY KEY, failures INTEGER NOT NULL, block
             attempt=db.execute('SELECT failures,blocked_until FROM attempts WHERE account=?',(account,)).fetchone()
             if attempt and attempt[1]>now:raise SyntheticAuthDenied()
             failures=attempt[0] if attempt and attempt[1]==0 else 0
-            expected=hashlib.pbkdf2_hmac('sha256',password.encode(),base64.b64decode(record['salt']),600000).hex()
-            success=hmac.compare_digest(expected,record['digest'])
             failures=0 if success else failures+1
             db.execute('INSERT OR REPLACE INTO attempts VALUES(?,?,?)',(account,failures,now+30 if failures>=5 else 0))
             if success:
@@ -132,3 +137,22 @@ CREATE TABLE attempts(account TEXT PRIMARY KEY, failures INTEGER NOT NULL, block
             current=self._lookup(db,row[0])
             if current['firebase_uid']!=uid:raise SyntheticAuthDenied()
             return current['expires_at']
+
+    @contextmanager
+    def snapshot_resume(self,old_editing,new_editing,login_digest,uid,started_at,captured_at):
+        """Lock both login records while an expired snapshot is confirmed or submitted."""
+        with self.connection() as db:
+            db.execute('BEGIN IMMEDIATE')
+            def check():
+                old=db.execute('SELECT s.account,s.issued,s.expires,s.revoked FROM bindings b '
+                    'JOIN sessions s ON s.digest=b.digest WHERE b.editing_id=?',(old_editing,)).fetchone()
+                new=db.execute('SELECT digest FROM bindings WHERE editing_id=?',(new_editing,)).fetchone()
+                now=int(self.clock())
+                if (old is None or old[0] not in self.accounts or old[3] != 0
+                        or self.accounts[old[0]]['firebase_uid']!=uid
+                        or not old[1]<=started_at<=captured_at<old[2]<=now
+                        or new is None or new[0]!=login_digest):
+                    raise SyntheticAuthDenied()
+                if self._lookup(db,new[0])['firebase_uid']!=uid:raise SyntheticAuthDenied()
+            check()
+            yield check

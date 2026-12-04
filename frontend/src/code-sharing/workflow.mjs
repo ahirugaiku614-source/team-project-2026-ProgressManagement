@@ -12,7 +12,7 @@ export function initialState() {
   return { me: null, teams: [], projects: [], tasks: [], teamId: null, projectId: null, taskId: null,
     membership: false, reviews: [], offset: 0, more: false, detail: null, diff: null, detailError: '',
     loading: false, detailLoading: false, busy: false, operation: null, reviewUncertain: false, message: '', error: '', filter: 'すべて',
-    basis: null, environment: null, candidates: [], selectedDeletes: [], deletionIds: [], preview: null,
+    basis: null, environment: null, environmentRetry: null, candidates: [], selectedDeletes: [], deletionIds: [], preview: null,
     journal: null, result: null, title: '', description: '', previousRequestId: null, reason: '',
     sessionConnected: false, visibleFiles: 40 }
 }
@@ -29,11 +29,20 @@ export function permissions(s) {
 }
 
 export function createWorkflow({ request, state = initialState(), storage = null, now = () => Date.now(),
-  makeId = () => crypto.randomUUID(), confirm = () => false, sessionSource = null } = {}) {
+  makeId = () => crypto.randomUUID(), confirm = () => false, sessionSource = null,
+  scheduleEditorLease = (callback, delay) => { const timer = setTimeout(callback, delay); timer.unref?.(); return timer },
+  cancelEditorLease = timer => clearTimeout(timer) } = {}) {
   // 本番の編集セッション取得契約はまだない。テストの明示注入以外では収集を許可しない。
   // セッションIDを手入力する画面や、URLから模擬機能へ切り替える機能は作らない。
   const s = state; s.sessionConnected = !!sessionSource
   let managedSession = null
+  let editorLeaseTimer = null, editorLeaseVersion = 0
+  function stopEditorLease() {
+    // 画面・対象・認証が変わった後に、古い編集環境の更新を予約し続けない。
+    editorLeaseVersion++
+    if (editorLeaseTimer !== null) cancelEditorLease(editorLeaseTimer)
+    editorLeaseTimer = null
+  }
   // コンテキストと読取り操作ごとの世代を持ち、遅れた応答による画面の巻戻りを防止する。
   // 書込みは単一ラッチで直列化し、画面切替をサーバー操作の取消しとは解釈しない。
   let epoch = 0, detailEpoch = 0, listEpoch = 0, workEpoch = 0, controller = new AbortController(), mutationLock = false
@@ -52,9 +61,10 @@ export function createWorkflow({ request, state = initialState(), storage = null
   }
   function read(k) { try { const value = storage?.getItem(k) || 'null'; return value.length > 4096 ? { invalid: true } : JSON.parse(value) } catch { return { invalid: true } } }
   function clearWork() {
+    stopEditorLease()
     managedSession = null; s.sessionConnected = !!sessionSource
     s.editorUrl = null
-    Object.assign(s, { basis: null, environment: null, candidates: [], selectedDeletes: [], deletionIds: [], preview: null,
+    Object.assign(s, { basis: null, environment: null, environmentRetry: null, candidates: [], selectedDeletes: [], deletionIds: [], preview: null,
       journal: null, result: null, title: '', description: '', previousRequestId: null })
   }
   function reset() {
@@ -133,8 +143,8 @@ export function createWorkflow({ request, state = initialState(), storage = null
       if (e !== epoch || work !== workEpoch) return
       if (s.basis?.id !== current.basis?.id) {
         // 新世代へ旧session・確認ID・接続リンクを持ち越さない。旧環境自体は削除しない。
-        managedSession = null; s.sessionConnected = !!sessionSource
-        s.preview = null; s.editorUrl = null; s.result = null
+        stopEditorLease(); managedSession = null; s.sessionConnected = !!sessionSource
+        s.preview = null; s.editorUrl = null; s.result = null; s.environmentRetry = null
       }
       s.basis = current.basis; s.environment = environment; restore()
     } catch (error) { if (e === epoch && work === workEpoch) { s.error = explain(error); s.preview = null; s.basis = null; s.environment = null } }
@@ -178,6 +188,7 @@ export function createWorkflow({ request, state = initialState(), storage = null
       const result = await request(path + '/editing-sessions', { method: 'POST', body: {} })
       if (e !== epoch) return
       if (!uuid(result.session_id) || !Number.isFinite(serverTime(result.expires_at)) || serverTime(result.expires_at) <= now()) throw new ApiError(502, 'RESPONSE_INVALID')
+      stopEditorLease(); s.editorUrl = null
       managedSession = result.session_id; s.sessionConnected = true
       s.message = '管理側で編集セッションを確認しました。未保存の変更は提出対象に含まれません。'
     })
@@ -185,42 +196,90 @@ export function createWorkflow({ request, state = initialState(), storage = null
   async function openEditor() {
     if (!active() || !managedSession) return
     await mutate('EDITOR_ACCESS', async e => {
-      const result = await request(workPath() + '/editor-access', { method: 'POST', body: { session_id: managedSession } })
-      if (e !== epoch) return
-      if (!uuid(s.basis?.workspace_id) || result.url !== '/code-server/' + s.basis.workspace_id + '/') throw new ApiError(502, 'RESPONSE_INVALID')
-      s.editorUrl = result.url
-      s.message = '下の接続リンクを開いてください。リンクの権限は短時間で失効します。'
+      stopEditorLease(); s.editorUrl = null
+      const version = editorLeaseVersion, session = managedSession, basis = s.basis.id
+      const workspace = s.basis.workspace_id, path = workPath() + '/editor-access'
+      const current = () => version === editorLeaseVersion && e === epoch && managedSession === session
+        && s.basis?.id === basis && s.basis?.workspace_id === workspace
+        && s.basis?.state === 'ACTIVE' && s.membership
+      const update = async () => {
+        // Cookieの値は読まない。同じ認証済みAPIで現在の所属・担当・session・失効を
+        // 毎回検査し、HttpOnly/Secure/Strict/専用Path・60秒の既存契約を維持する。
+        const result = await request(path, { method: 'POST', body: { session_id: session } })
+        if (!current()) return
+        const remaining = serverTime(result.expires_at) - now()
+        if (!uuid(workspace) || result.url !== '/code-server/' + workspace + '/'
+            || !Number.isFinite(remaining) || remaining <= 0) throw new ApiError(502, 'RESPONSE_INVALID')
+        s.editorUrl = result.url
+        editorLeaseTimer = scheduleEditorLease(async () => {
+          editorLeaseTimer = null
+          if (!current()) return
+          try { await update() } catch (error) {
+            if (!current()) return
+            // 結果不明・失効を成功とせず、自動再試行しない。収集や保存は呼ばない。
+            stopEditorLease(); managedSession = null; s.sessionConnected = false; s.editorUrl = null
+            s.error = explain(error) + ' 接続の更新を停止しました。編集内容を保持し、編集セッションを再確認してください。'
+          }
+        }, Math.min(20000, Math.max(1000, Math.floor(remaining / 3))))
+      }
+      await update()
+      if (current()) s.message = '下の接続リンクを開いてください。この管理画面を開いている間だけ接続権限を定期確認します。セッション失効時は接続を拒否します。'
     })
+  }
+  async function sendEnvironment(record, e) {
+    const path = taskPath() + '/work-bases/environment', k = key() + ':environment'
+    const previous = record.previous_basis_id
+    const session = previous ? (sessionSource ? await sessionSource() : managedSession) : null
+    if (e !== epoch) return
+    const result = await request(path, { method: 'POST', body: { request_id: record.request_id,
+      previous_basis_id: previous, session_id: session } })
+    if (e !== epoch) return
+    if (result.state !== 'CONFIRMED' || !uuid(result.basis_id)) {
+      s.error = '作業環境の準備結果が不明です。再実行せず結果を確認してください。'; return
+    }
+    save(k, null); s.environmentRetry = null; await refreshWork()
+    if (e === epoch) s.message = '新しい作業環境を準備しました。以前の環境は上書きしていません。'
   }
   async function prepareEnvironment(latest = false) {
     if (!s.taskId || (latest && (!active() || !s.sessionConnected)) || (!latest && s.basis?.state === 'ACTIVE')) return
-    const path = taskPath() + '/work-bases/environment', k = key() + ':environment'
+    const k = key() + ':environment'
     const previous = latest ? s.basis.id : null
     await mutate('ENVIRONMENT', async e => {
       // 応答不明の準備操作は同じIDで照会する。別IDの自動再実行はしない。
       if (read(k)) { s.error = '準備操作の記録があります。先に準備結果を確認してください。'; return }
-      const request_id = makeId()
-      save(k, { request_id, previous_basis_id: previous })
-      const result = await request(path, { method: 'POST', body: { request_id,
-        previous_basis_id: previous, session_id: latest ? (sessionSource ? await sessionSource() : managedSession) : null } })
-      if (e !== epoch) return
-      if (result.state !== 'CONFIRMED' || !uuid(result.basis_id)) {
-        s.error = '作業環境の準備結果が不明です。再実行せず結果を確認してください。'; return
-      }
-      save(k, null); await refreshWork()
-      if (e === epoch) s.message = '新しい作業環境を準備しました。以前の環境は上書きしていません。'
+      const record = { request_id: makeId(), previous_basis_id: previous }
+      save(k, record); s.environmentRetry = null
+      await sendEnvironment(record, e)
     })
   }
   async function checkEnvironment() {
     const record = read(key() + ':environment'), e = epoch
+    s.environmentRetry = null
     if (!uuid(record?.request_id)) { s.error = '照会する準備操作はありません。'; return }
     try {
       const result = await get(taskPath() + '/work-bases/environment/requests/' + record.request_id)
       if (e !== epoch) return
       if (result.state === 'CONFIRMED' && uuid(result.basis_id)) {
         save(key() + ':environment', null); await refreshWork()
+      } else if (result.state === 'UNKNOWN' && result.outcome === 'UNKNOWN'
+          && result.request_id === record.request_id
+          && (record.previous_basis_id === null || uuid(record.previous_basis_id))) {
+        s.environmentRetry = record
+        s.error = '準備結果は未確定です。記録なしは未実行の証明になりません。同じIDでの再実行は明示操作が必要です。'
       } else s.error = '準備結果は未確定です。記録なしは未実行の証明になりません。管理者に確認してください。'
     } catch (error) { if (e === epoch) s.error = explain(error) }
+  }
+  async function retryEnvironment() {
+    const checked = s.environmentRetry, record = read(key() + ':environment')
+    if (s.busy || !checked || !record || checked.request_id !== record.request_id
+        || checked.previous_basis_id !== record.previous_basis_id
+        || !uuid(record.request_id)
+        || (record.previous_basis_id !== null
+          && (!active() || !s.sessionConnected || s.basis.id !== record.previous_basis_id))
+        || (record.previous_basis_id === null && s.basis?.state === 'ACTIVE')) return
+    if (!confirm('結果不明の準備操作を同じIDで再実行しますか？新しいIDは発行しません。')) return
+    s.environmentRetry = null
+    await mutate('ENVIRONMENT', e => sendEnvironment(record, e))
   }
   async function checkConfirmation() {
     if (!uuid(s.preview?.confirmation_id)) return
@@ -327,8 +386,11 @@ export function createWorkflow({ request, state = initialState(), storage = null
     if (!canPreview()) return
     const body = payload(), sig = signature(), path = workPath()
     await mutate('PREVIEW', async e => {
+      const sessionId = sessionSource ? await sessionSource() : managedSession
+      if (e !== epoch) return
+      if (!uuid(sessionId)) throw new ApiError(503, 'EDIT_SESSION_UNVERIFIED')
       s.preview = null
-      const result = await request(path + '/preview', { method: 'POST', body })
+      const result = await request(path + '/preview', { method: 'POST', body: { ...body, editing_session_id: sessionId } })
       if (!uuid(result.confirmation_id) || !Number.isFinite(serverTime(result.expires_at)) || typeof result.no_change !== 'boolean'
         || !Array.isArray(result.changes) || result.changes.length > 1000
         || result.changes.some(f=>!f || typeof f.path!=='string' || !['ADDED','MODIFIED','DELETED'].includes(f.change))
@@ -343,9 +405,12 @@ export function createWorkflow({ request, state = initialState(), storage = null
     const body = { ...payload(), confirmation_id: s.preview.confirmation_id }, path = workPath(), k = key()
     const j = { ...s.journal, pending: 'SUBMIT' }
     await mutate('SUBMIT', async e => {
+      const sessionId = sessionSource ? await sessionSource() : managedSession
+      if (e !== epoch) return
+      if (!uuid(sessionId)) throw new ApiError(503, 'EDIT_SESSION_UNVERIFIED')
       s.journal = j; save(k, j)
       let result
-      try { result = await request(path + '/change-request', { method: 'POST', body }) }
+      try { result = await request(path + '/change-request', { method: 'POST', body: { ...body, editing_session_id: sessionId } }) }
       catch (error) {
         // 記録前に確定した拒否だけは再確認を許可する。通信不明・DB/Git障害ではラッチを保持する。
         if (['PREVIEW_CHANGED','PREVIEW_EXPIRED','UNSAVED_CHANGES','INVALID_REQUEST','WORK_BASIS_INACTIVE'].includes(error.code)) {
@@ -419,7 +484,7 @@ export function createWorkflow({ request, state = initialState(), storage = null
   }
   function dispose() { reset() }
   return { state: s, bootstrap, selectTeam, selectProject, selectTask, refreshWork, loadReviews, openReview,
-    refreshEnvironment, connectSession, openEditor, prepareEnvironment, checkEnvironment, checkConfirmation,
+    refreshEnvironment, connectSession, openEditor, prepareEnvironment, checkEnvironment, retryEnvironment, checkConfirmation,
     start, collect, checkResult, loadCandidates, confirmDeletions, preview, submit, reviewAction,
     invalidatePreview, canPreview, canSubmit, active, nextChange, dispose }
 }

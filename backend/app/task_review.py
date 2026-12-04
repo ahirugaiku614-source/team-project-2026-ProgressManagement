@@ -259,7 +259,7 @@ class TaskReviewService:
         if (binding is None or (binding.basis_id,binding.workspace_id,binding.source_generation,binding.editing_session_id)!=
                 (basis.id,basis.workspace_id,basis.source_generation,row.editing_session_id)):conflict()
         permit=self.db.get(models.SubmissionPermit,row.permit_id,populate_existing=True)
-        if (permit is None or permit.consumed_at is None or permit.token_digest!=row.permit_digest
+        if (permit is None or permit.consumed_at is None or permit.purpose!='TASK_SUBMISSION' or permit.token_digest!=row.permit_digest
                 or (permit.student_id,permit.team_id,permit.project_id,permit.task_id,permit.folder_path,permit.editing_session_id)!=
                 (row.student_id,row.team_id,row.project_id,row.task_id,row.folder_path,row.editing_session_id)):conflict()
         request=SubmissionCollection(row.id,row.request_id,row.editing_session_id,target)
@@ -318,7 +318,7 @@ class TaskReviewService:
                 'deletions':deletes,'previous_request_id':previous_request_id}
         return recipe
 
-    def preview(self,actor,basis_id,submission_id,title,description=None,*,deletion_ids=(),previous_request_id=None):
+    def preview(self,actor,basis_id,submission_id,title,description=None,*,deletion_ids=(),previous_request_id=None,authorization_check=None):
         """確認操作は変換commit/参照/ChangeRequestを作成しない。本文は返さない。"""
         basis=self.db.get(models.WorkBasis,basis_id)
         if basis is None:conflict()
@@ -333,6 +333,7 @@ class TaskReviewService:
             # 一時的な確認IDはDBへ固定する。後の提出は同じ入力ダイジェストを要求する。
             row=models.WorkReviewPreview(id=str(uuid4()),basis_id=basis.id,submission_id=source.id,
                 input_digest=digest(recipe),expires_at=datetime.utcnow()+timedelta(minutes=10))
+            if authorization_check is not None:authorization_check()
             self.db.add(row);self.db.commit()
             return {'confirmation_id':row.id,'expires_at':row.expires_at,'changes':changes,
                     'diff':preview_diff(base,files,changes),
@@ -340,7 +341,7 @@ class TaskReviewService:
                     'excluded_paths':[p for p in sorted(base) if p.startswith(basis.folder_path+'/') and not eligible(p[len(basis.folder_path)+1:])],
                     'main_differs':git.read_ref(('heads','main')) not in (None,basis.base_commit)}
 
-    def convert(self,actor,basis_id,submission_id,title,description=None,*,deletion_ids=(),previous_request_id=None,recover=False,confirmation_id=None):
+    def convert(self,actor,basis_id,submission_id,title,description=None,*,deletion_ids=(),previous_request_id=None,recover=False,confirmation_id=None,authorization_check=None):
         basis=self.db.get(models.WorkBasis,basis_id)
         if basis is None:conflict()
         with self.session_factory(basis.project_id) as git:
@@ -364,12 +365,13 @@ class TaskReviewService:
                 saved=git.journal_read(source.id,'conversion')
                 if saved is None or not exact(saved['recipe'],recipe):conflict()
                 if conversion.state in ('READY','NO_CHANGE'):
-                    return self._finish(git,conversion,saved,recipe,actor,commit=False)
+                    return self._finish(git,conversion,saved,recipe,actor,commit=False,authorization_check=authorization_check)
                 if not recover:conflict()
-                return self._finish(git,conversion,saved,recipe,actor)
+                return self._finish(git,conversion,saved,recipe,actor,authorization_check=authorization_check)
             if git.journal_read(source.id,'conversion') is not None:conflict()
             conversion=models.TaskReviewConversion(submission_id=source.id,basis_id=basis.id,input_digest=fingerprint,
                 recipe=json.dumps(recipe,sort_keys=True),state='PREPARED',previous_request_id=previous_request_id)
+            if authorization_check is not None:authorization_check()
             self.db.add(conversion);self.db.commit()  # 入力をGit変換より先に固定する。
             try:
                 base=checked_files(git,basis.base_commit)
@@ -381,7 +383,7 @@ class TaskReviewService:
                     data=('Review snapshot '+reference_key(basis.project_id,actor.id,request_key)+'\n').encode()).decode().strip()
                 record={'recipe':recipe,'generated_commit':generated,'created_at':datetime.utcnow().isoformat()}
                 git.journal_create(source.id,'conversion',record)
-                return self._finish(git,conversion,record,recipe,actor)
+                return self._finish(git,conversion,record,recipe,actor,authorization_check=authorization_check)
             except Exception:
                 self.db.rollback();conversion=self.db.get(models.TaskReviewConversion,submission_id,populate_existing=True)
                 # レビュー登録のcommitも、成功後に応答だけ失う可能性がある。
@@ -389,7 +391,7 @@ class TaskReviewService:
                 if conversion is not None and conversion.state in ('READY','NO_CHANGE'):
                     saved=git.journal_read(source.id,'conversion')
                     if saved is None:conflict()
-                    return self._finish(git,conversion,saved,recipe,actor,commit=False)
+                    return self._finish(git,conversion,saved,recipe,actor,commit=False,authorization_check=authorization_check)
                 if conversion is not None:
                     changed=self.db.query(models.TaskReviewConversion).filter_by(
                         submission_id=submission_id,state='PREPARED',input_digest=fingerprint).update(
@@ -397,10 +399,14 @@ class TaskReviewService:
                     if changed:self.db.commit()
                 raise
 
-    def _finish(self,git,conversion,saved,recipe,actor,commit=True):
+    def _finish(self,git,conversion,saved,recipe,actor,commit=True,authorization_check=None):
         # PREPAREDのcommitで認可ロックは解放されるため、DB確定の直前にも再取得する。
         # 更新側のトリガーと同じ基準行をロックし、途中の失効を成功で上書きしない。
-        self._basis(git,actor,recipe['basis']['id'])
+        current_basis,target=self._basis(git,actor,recipe['basis']['id'])
+        if authorization_check is not None:
+            authorization_check()
+            source=self._submission(git,actor,current_basis,target,recipe['submission_id'])
+            if source.commit_id!=recipe['source_commit']:conflict()
         basis=recipe['basis'];base=basis['base_commit'];head=saved['generated_commit']
         if conversion.generated_commit not in (None,head):conflict()
         if not commit:
@@ -412,6 +418,7 @@ class TaskReviewService:
         if head is None:
             # 変更なしでも入力から再構成して照合する。収集元へはアクセスしない。
             if expected_tree!=git.run('rev-parse',base+'^{tree}').decode().strip():conflict()
+            if authorization_check is not None:authorization_check()
             conversion.state='NO_CHANGE'
             if commit:self.db.commit()
             return conversion
@@ -423,9 +430,11 @@ class TaskReviewService:
             'project_id':basis['project_id'],'submitted_by':actor.id,'request_key':recipe['request_key'],
             'title':recipe['title'],'description':recipe['description'],'created_at':saved['created_at'],
             'base_commit':base,'snapshot_commit':head}
+        if authorization_check is not None:authorization_check()
         row=register_review_snapshot(self.db,git,manifest,repair=commit)
         if conversion.change_request_id not in (None,row.id):conflict()
         if conversion.generated_commit not in (None,head):conflict()
+        if authorization_check is not None:authorization_check()
         conversion.generated_commit=head;conversion.change_request_id=row.id;conversion.state='READY'
         if commit:self.db.commit()
         return conversion

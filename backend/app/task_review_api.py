@@ -3,7 +3,9 @@
 本文・OID・ref・絶対パスは入出力に含めない。依存注入はサーバー設定だけで行い、
 HTTPパラメーターから模擬providerや模擬検証器を選択する機能は設けない。
 """
+import logging
 import time
+from contextlib import contextmanager, ExitStack
 from datetime import datetime
 from uuid import UUID
 
@@ -19,12 +21,14 @@ from app.db.database import get_db
 from app.project_storage import get_project_storage, StorageConflict, StorageUnavailable
 from app.review_git import ReviewInvalid, ReviewLimit
 from app.submission_targets import TargetForbidden, TargetInvalid, TargetConflict
-from app.submissions import lock_target, submit
+from app.submissions import lock_target, lock_target_readonly, submit
 from app.submission_api import SubmissionRequest
 from app.submission_provider import get_submission_provider, ProviderUnavailable
 from app.submission_authorization import DeniedSessionVerifier, VerifiedSession, check_session
 from app.task_review import TaskReviewService, TaskReviewError, DeniedWorkspaces
 from app.task_review_lifecycle import require_lifecycle
+
+EDITOR_GATE_SLOW_LOG_MS = 500.0
 
 
 class PublicError(Exception):
@@ -89,6 +93,7 @@ class ReviewInput(BaseModel):
     description: str | None = Field(default=None, max_length=4000)
     deletion_ids: list[UUID] = Field(default_factory=list, max_length=1000)
     previous_request_id: int | None = Field(default=None, gt=0)
+    editing_session_id: UUID | None = None
 
 
 class EmptyInput(BaseModel):
@@ -148,6 +153,27 @@ def require_saved_session(service, sessions, actor, basis, source):
         raise PublicError(503, 'EDIT_SESSION_UNVERIFIED') from None
 
 
+@contextmanager
+def review_session(service, sessions, actor, basis, source, requested):
+    if requested is None or str(requested)==source.editing_session_id:
+        require_saved_session(service,sessions,actor,basis,source)
+        yield None
+        return
+    resume=getattr(sessions,'resume_snapshot',None)
+    if resume is None:raise PublicError(503,'EDIT_SESSION_UNVERIFIED')
+    target=lock_target(service.db,actor,basis.team_id,basis.project_id,basis.task_id)
+    with ExitStack() as stack:
+        try:
+            check=stack.enter_context(resume(target,actor,basis,source,str(requested)))
+        except ProviderUnavailable:
+            raise PublicError(503,'EDIT_SESSION_UNVERIFIED') from None
+        def recheck():
+            try:check()
+            except ProviderUnavailable:
+                raise PublicError(503,'EDIT_SESSION_UNVERIFIED') from None
+        yield recheck
+
+
 def create_task_review_router(member_resolver):
     router = APIRouter(route_class=SafeRoute)
     root = '/api/teams/{team_id}/projects/{project_id}/tasks/{task_id}/work-bases'
@@ -186,9 +212,12 @@ def create_task_review_router(member_resolver):
             team_id=team_id, project_id=project_id, task_id=task_id, request_id=str(request_id)).first()
         return runtime.inspect_operation(user,row) if row else {'outcome': 'UNKNOWN', 'state': 'UNKNOWN', 'request_id': str(request_id), 'basis_id': None}
 
-    def scope(service, user, team, project, task, basis_id=None):
+    def scope(service, user, team, project, task, basis_id=None, *, read_only=False):
         require_lifecycle(service.db)
-        lock_target(service.db, user, team, project, task)
+        if read_only:
+            lock_target_readonly(service.db, user, team, project, task)
+        else:
+            lock_target(service.db, user, team, project, task)
         if basis_id is None:return None
         row = service.db.get(models.WorkBasis, str(basis_id), populate_existing=True)
         if row is None or (row.member_id, row.team_id, row.project_id, row.task_id) != (user.id, team, project, task):
@@ -220,9 +249,11 @@ def create_task_review_router(member_resolver):
 
     @router.get(root + '/current')
     def current(team_id: int, project_id: int, task_id: int, user=Depends(member_resolver), service=Depends(get_task_review_service)):
-        scope(service, user, team_id, project_id, task_id)
+        scope(service, user, team_id, project_id, task_id, read_only=True)
         rows = service.db.query(models.WorkBasis).filter_by(member_id=user.id, team_id=team_id, project_id=project_id, task_id=task_id).order_by(models.WorkBasis.created_at.desc()).all()
-        return {'basis': basis_public(rows[0]) if rows else None}
+        result = {'basis': basis_public(rows[0]) if rows else None}
+        service.db.rollback()
+        return result
 
     @router.get(root + '/{basis_id}')
     def basis(team_id: int, project_id: int, task_id: int, basis_id: UUID, user=Depends(member_resolver), service=Depends(get_task_review_service)):
@@ -259,7 +290,17 @@ def create_task_review_router(member_resolver):
         runtime.sessions.verify(target, session.id, basis.source_generation)
         token = secrets.token_urlsafe(32)
         from datetime import timedelta
-        expires = min(session.expires_at, datetime.utcnow() + timedelta(seconds=60))
+        now = datetime.utcnow()
+        expires = min(session.expires_at, now + timedelta(seconds=60))
+        # 継続WebSocketは接続時のCookieを保持する。新しいCookieの発行だけでは
+        # 旧接続が60秒で切れるため、今回認可した同じsession/workspaceの有効な
+        # leaseだけを同一transactionで更新する。期限切れは復活させず、別session・
+        # 別workspaceへは触れない。各gateの現在認可・失効検査も引き続き必須。
+        runtime.service.db.query(models.WorkEditorAccess).filter(
+            models.WorkEditorAccess.session_id == session.id,
+            models.WorkEditorAccess.workspace_id == basis.workspace_id,
+            models.WorkEditorAccess.expires_at > now,
+        ).update({models.WorkEditorAccess.expires_at: expires}, synchronize_session=False)
         runtime.service.db.add(models.WorkEditorAccess(token_digest=token_digest(token),
             session_id=session.id, workspace_id=basis.workspace_id, expires_at=expires))
         runtime.service.db.commit()
@@ -273,21 +314,77 @@ def create_task_review_router(member_resolver):
     def editor_gate(workspace_id: UUID, request: Request, runtime=Depends(get_gateway_environment)):
         import re
         from app.submissions import token_digest
-        if not runtime.editor_gateway:raise PublicError(503, 'EDITOR_GATEWAY_UNAVAILABLE')
-        token = request.cookies.get('work_editor_' + str(workspace_id), '')
-        if not re.fullmatch(r'[A-Za-z0-9_-]{43}', token):raise PublicError(401, 'AUTHENTICATION_REQUIRED')
-        db = runtime.service.db
-        access = db.get(models.WorkEditorAccess, token_digest(token))
-        if access is None or access.workspace_id != str(workspace_id) or access.expires_at <= datetime.utcnow():
-            raise PublicError(401, 'AUTHENTICATION_REQUIRED')
-        session = db.get(models.WorkEditingSession, access.session_id, populate_existing=True)
-        basis = db.get(models.WorkBasis, session.basis_id) if session else None
-        if basis is None or basis.workspace_id != str(workspace_id):raise PublicError(403, 'REVIEW_FORBIDDEN')
-        actor = db.get(models.User, session.member_id)
-        target = lock_target(db, actor, basis.team_id, basis.project_id, basis.task_id)
-        runtime.sessions.verify(target, session.id, basis.source_generation)
-        # auth_request専用の読取り。cookie更新・収集・復旧は行わない。
-        return Response(status_code=204)
+        started = time.perf_counter()
+        connection_checkout_ms = capability_identity_ms = workspace_ms = 0.0
+        stage = 'capability'
+        outcome = 'denied'
+        try:
+            if not runtime.editor_gateway:raise PublicError(503, 'EDITOR_GATEWAY_UNAVAILABLE')
+            token = request.cookies.get('work_editor_' + str(workspace_id), '')
+            if not re.fullmatch(r'[A-Za-z0-9_-]{43}', token):raise PublicError(401, 'AUTHENTICATION_REQUIRED')
+            db = runtime.service.db
+            checkout_started = time.perf_counter()
+            db.connection()
+            connection_checkout_ms = (time.perf_counter() - checkout_started) * 1000
+            from app.work_environment import EditingSessions
+            capability_started = time.perf_counter()
+            try:
+                if isinstance(runtime.sessions, EditingSessions):
+                    stage = 'capability_identity'
+                    records = (db.query(models.WorkEditorAccess, models.WorkEditingSession,
+                                         models.WorkBasis, models.User)
+                               .outerjoin(models.WorkEditingSession,
+                                          models.WorkEditingSession.id == models.WorkEditorAccess.session_id)
+                               .outerjoin(models.WorkBasis,
+                                          models.WorkBasis.id == models.WorkEditingSession.basis_id)
+                               .outerjoin(models.User,
+                                          models.User.id == models.WorkEditingSession.member_id)
+                               .filter(models.WorkEditorAccess.token_digest == token_digest(token),
+                                       models.WorkEditorAccess.workspace_id == str(workspace_id),
+                                       models.WorkEditorAccess.expires_at > datetime.utcnow())
+                               .populate_existing().first())
+                else:
+                    access = db.get(models.WorkEditorAccess, token_digest(token))
+            finally:
+                capability_identity_ms = (time.perf_counter() - capability_started) * 1000
+            if isinstance(runtime.sessions, EditingSessions):
+                if records is None:
+                    raise PublicError(401, 'AUTHENTICATION_REQUIRED')
+                access, session, basis, actor = records
+            elif (access is None or access.workspace_id != str(workspace_id)
+                  or access.expires_at <= datetime.utcnow()):
+                raise PublicError(401, 'AUTHENTICATION_REQUIRED')
+            stage = 'workspace_authorization'
+            workspace_started = time.perf_counter()
+            try:
+                if isinstance(runtime.sessions, EditingSessions):
+                    if records is not None:
+                        runtime.sessions.verify_workspace(
+                            str(workspace_id), access.session_id, records=(session, basis, actor))
+                    else:
+                        runtime.sessions.verify_workspace(str(workspace_id), access.session_id)
+                else:
+                    # 旧インターフェースの検証器には従来の入口側認可も適用する。
+                    session = db.get(models.WorkEditingSession, access.session_id, populate_existing=True)
+                    basis = db.get(models.WorkBasis, session.basis_id) if session else None
+                    if basis is None or basis.workspace_id != str(workspace_id):raise PublicError(403, 'REVIEW_FORBIDDEN')
+                    actor = db.get(models.User, session.member_id)
+                    target = lock_target(db,actor,basis.team_id,basis.project_id,basis.task_id)
+                    runtime.sessions.verify(target, session.id, basis.source_generation)
+            finally:
+                workspace_ms = (time.perf_counter() - workspace_started) * 1000
+            # auth_request専用の読取り。cookie更新・収集・復旧は行わない。
+            outcome = 'authorized'
+            return Response(status_code=204)
+        finally:
+            total_ms = (time.perf_counter() - started) * 1000
+            logging.getLogger(__name__).log(
+                logging.WARNING if total_ms >= EDITOR_GATE_SLOW_LOG_MS else logging.DEBUG,
+                'Editor gate timing outcome=%s stage=%s connection_checkout_ms=%.1f '
+                'capability_identity_ms=%.1f '
+                'workspace_authorization_ms=%.1f total_ms=%.1f',
+                outcome, stage, connection_checkout_ms, capability_identity_ms, workspace_ms,
+                total_ms)
 
     @router.get(root + '/{basis_id}/deletion-candidates')
     def candidates(team_id: int, project_id: int, task_id: int, basis_id: UUID, user=Depends(member_resolver), service=Depends(get_task_review_service)):
@@ -379,18 +476,19 @@ def create_task_review_router(member_resolver):
                 user=Depends(member_resolver), service=Depends(get_task_review_service), sessions=Depends(get_review_sessions)):
         row = scope(service, user, team_id, project_id, task_id, basis_id)
         source = source_for(service, user, row, payload.submission_id)
-        require_saved_session(service, sessions, user, row, source)
-        return service.preview(user, row.id, source.id, payload.title, payload.description, **arguments(payload))
+        with review_session(service,sessions,user,row,source,payload.editing_session_id) as check:
+            return service.preview(user, row.id, source.id, payload.title, payload.description,
+                                   authorization_check=check, **arguments(payload))
 
     @router.post(root + '/{basis_id}/change-request')
     def register(team_id: int, project_id: int, task_id: int, basis_id: UUID, payload: ConfirmedReview,
                  user=Depends(member_resolver), service=Depends(get_task_review_service), sessions=Depends(get_review_sessions)):
         row = scope(service, user, team_id, project_id, task_id, basis_id)
         source = source_for(service, user, row, payload.submission_id)
-        require_saved_session(service, sessions, user, row, source)
-        converted = service.convert(user, row.id, source.id, payload.title, payload.description,
-                                    confirmation_id=str(payload.confirmation_id), **arguments(payload))
-        return result_public(service, row, source, converted)
+        with review_session(service,sessions,user,row,source,payload.editing_session_id) as check:
+            converted = service.convert(user, row.id, source.id, payload.title, payload.description,
+                                        confirmation_id=str(payload.confirmation_id), authorization_check=check, **arguments(payload))
+            return result_public(service, row, source, converted)
 
     def result_public(service, row, source, converted):
         cr = service.db.get(models.ChangeRequest, converted.change_request_id) if converted and converted.change_request_id else None

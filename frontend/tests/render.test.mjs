@@ -67,6 +67,15 @@ test('提出前の確認差分もHTMLを実行せず描画する', async () => {
   const html=await render(s)
   assert.ok(html.includes('提出前のコード差分'));assert.ok(html.includes('&lt;script&gt;synthetic'))
   assert.ok(!html.includes('<script>synthetic</script>'))
+  assert.ok(html.indexOf('変更確認済み') < html.indexOf('提出前のコード差分'))
+  assert.ok(html.indexOf('提出前のコード差分') < html.indexOf('変更を提出</button>'))
+})
+test('提出前の差分表示で省略を明示する', async () => {
+  const s=sample();s.preview={diff:{files:Array.from({length:41},(_,i)=>({path:`file-${i}`,patch:i===0?'x'.repeat(20001):'変更'})),truncated:false}}
+  const html=await render(s)
+  assert.ok(html.includes('表示上限により一部を省略しています。'))
+  assert.ok(html.includes('差分の一部を省略しています。'))
+  assert.ok(!html.includes('file-40'))
 })
 test('失効・除外・変更なし・期限切れを表示する', async () => {
   const s=sample();s.basis.state='REVOKED';s.preview={no_change:true,changes:[],excluded_paths:['src/.env'],expires_at:'2000-01-01T00:00:00',excluded_policy_version:1,main_differs:true}

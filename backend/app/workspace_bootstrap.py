@@ -102,6 +102,9 @@ def install_backend(app,member_resolver,settings,*,enabled=False,collectors=(),g
         from app.work_environment import WorkEnvironment,SnapshotEditingSessions
         # gateはDBのcapabilityと現権限だけを読み、Git・初期化先には接続しない。
         selected=sessions_factory(db,request) if sessions_factory else SnapshotEditingSessions(db)
+        from app.submissions import lock_target_readonly
+        # このfactoryは要求ごとの新規session検証器を作る。書込みAPIと共有しない。
+        selected.target_locker=lock_target_readonly
         return WorkEnvironment(TaskReviewService(db),selected,editor_gateway=gateway_enabled)
     app.dependency_overrides[get_gateway_environment]=gateway
     if collectors:

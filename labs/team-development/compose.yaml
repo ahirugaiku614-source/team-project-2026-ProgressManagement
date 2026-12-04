@@ -118,7 +118,9 @@ services:
     mem_limit: 256m
     cpus: 0.5
     ports: ["127.0.0.1:${TEAM_TLS_PORT:?新規検証ポート}:8443"]
-    networks: [member-a, member-b, manager]
+    # internal網だけではDockerがpublished portを作らないため、TLS入口だけを別網へ置く案。
+    # Linux適用は追加承認後。管理・メンバー側のinternal属性や認可は変更しない。
+    networks: [member-a, member-b, manager, ingress]
     tmpfs: ["/tmp:rw,noexec,nosuid,nodev,size=16m"]
     volumes:
       - type: bind
@@ -139,6 +141,10 @@ services:
 # 管理側FastAPI・DB・Git・収集サービスは学生networkへ直接置かない。
 # 既存の収集Compose案のUDS・台帳分離を再利用し、学生にはDB/Git/socketを渡さない。
 networks:
+  ingress:
+    internal: false
+    # TLSのloopback公開専用。一般的な外向き通信のNATは有効化しない。
+    driver_opts: {com.docker.network.bridge.enable_ip_masquerade: "false"}
   member-a: {internal: true}
   member-b: {internal: true}
   manager: {internal: true}

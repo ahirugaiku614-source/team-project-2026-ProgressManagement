@@ -14,6 +14,7 @@ from sqlalchemy.exc import IntegrityError
 from sqlalchemy import text
 
 from app import models
+from app.submission_scope import SubmissionTarget, TargetConflict, TargetForbidden, TargetInvalid, positive_id
 from app.submission_targets import resolve_submission_target
 from app.submission_provider import SubmissionCollection, SubmissionSnapshot, ProviderUnavailable, EvidenceMismatch
 
@@ -24,18 +25,133 @@ def token_digest(token):
     return hashlib.sha256(token.encode("ascii")).hexdigest()
 
 
-def lock_target(db, actor, team_id, project_id, task_id):
+_READONLY_TARGET_LOCK_SQL = text("""
+/* editor_gate_ordered_shared_locks */
+-- Materialized count stages preserve lock order even when an earlier lookup is empty.
+WITH actor_row AS MATERIALIZED (
+    SELECT id FROM users WHERE id = :actor_id
+),
+project_row AS MATERIALIZED (
+    SELECT p.id, p.team_id
+    FROM projects AS p
+    JOIN actor_row AS actor ON actor.id = :actor_id
+    WHERE p.id = :project_id AND p.team_id = :team_id
+    FOR SHARE OF p
+),
+project_order AS MATERIALIZED (
+    SELECT count(*) AS completed FROM project_row
+),
+member_row AS MATERIALIZED (
+    SELECT m.team_id, m.user_id
+    FROM team_members AS m CROSS JOIN project_order
+    WHERE m.team_id = :team_id AND m.user_id = :actor_id
+    FOR SHARE OF m
+),
+member_order AS MATERIALIZED (
+    SELECT count(*) AS completed FROM member_row
+),
+task_row AS MATERIALIZED (
+    SELECT t.id, t.team_id, t.assignee_id
+    FROM tasks AS t CROSS JOIN member_order
+    WHERE t.id = :task_id AND t.team_id = :team_id
+    FOR SHARE OF t
+),
+task_order AS MATERIALIZED (
+    SELECT count(*) AS completed FROM task_row
+),
+target_row AS MATERIALIZED (
+    SELECT st.task_id, st.project_id, st.student_id, st.folder_path
+    FROM task_submission_targets AS st CROSS JOIN task_order
+    WHERE st.task_id = :task_id
+    FOR SHARE OF st
+)
+SELECT EXISTS(SELECT 1 FROM actor_row) AS actor_exists,
+       project_row.id AS project_id,
+       member_row.user_id AS member_user_id,
+       task_row.id AS task_id,
+       task_row.assignee_id AS task_assignee_id,
+       target_row.task_id AS target_task_id,
+       target_row.project_id AS target_project_id,
+       target_row.student_id AS target_student_id,
+       target_row.folder_path AS target_folder_path
+FROM (VALUES (1)) AS anchor(dummy)
+LEFT JOIN project_row ON TRUE
+LEFT JOIN member_row ON TRUE
+LEFT JOIN task_row ON TRUE
+LEFT JOIN target_row ON TRUE
+""")
+
+
+def lock_target(db, actor, team_id, project_id, task_id, *, read_only=False):
     # Git側の既存期限と区別してDB行ロックの待機も制限する。順序の全面変更は
     # 行わず、PostgreSQL実証までは実providerを有効にしない。
     if db.get_bind().dialect.name == 'postgresql':
         db.execute(text("SET LOCAL lock_timeout = '5s'"))
     # Match Stage 1 project lock order; re-read mutable authorization records.
-    db.query(models.Project).filter_by(id=project_id).with_for_update().all()
-    db.query(models.TeamMember).filter_by(team_id=team_id, user_id=actor.id).with_for_update().all()
-    db.query(models.Task).filter_by(id=task_id).with_for_update().all()
-    db.query(models.TaskSubmissionTarget).filter_by(task_id=task_id).with_for_update().all()
+    # 読取り専用gateのFOR SHAREもUPDATE/DELETEを防ぐ。gate同士だけを並行にし、
+    # 収集・許可・提出の既存呼出しは引き続きFOR UPDATEを使用する。
+    db.query(models.Project).filter_by(id=project_id).with_for_update(read=read_only).all()
+    db.query(models.TeamMember).filter_by(team_id=team_id, user_id=actor.id).with_for_update(read=read_only).all()
+    db.query(models.Task).filter_by(id=task_id).with_for_update(read=read_only).all()
+    db.query(models.TaskSubmissionTarget).filter_by(task_id=task_id).with_for_update(read=read_only).all()
     db.expire_all()
     return resolve_submission_target(db, actor, team_id=team_id, project_id=project_id, task_id=task_id)
+
+
+def lock_target_readonly(db, actor, team_id, project_id, task_id):
+    """認可情報を検査する読取り専用処理のため、共有ロックを順序どおり取得する。"""
+    is_postgresql = db.get_bind().dialect.name == 'postgresql'
+    if is_postgresql:
+        db.execute(text("SET LOCAL lock_timeout = '5s'"))
+    if not isinstance(actor, models.User):
+        raise TargetForbidden("Authenticated user required")
+    for value in (team_id, project_id, task_id, actor.id):
+        positive_id(value)
+    if is_postgresql:
+        row = db.execute(_READONLY_TARGET_LOCK_SQL, {
+            'actor_id': actor.id,
+            'team_id': team_id,
+            'project_id': project_id,
+            'task_id': task_id,
+        }).mappings().one()
+        if not row['actor_exists']:
+            raise TargetForbidden("Authenticated user required")
+        if row['member_user_id'] is None:
+            raise TargetForbidden("Current team membership required")
+        if row['project_id'] is None or row['task_id'] is None:
+            raise TargetInvalid("Task/project/team does not match")
+        if row['target_task_id'] is None:
+            raise TargetConflict("Submission target is not configured")
+        if row['target_project_id'] != project_id:
+            raise TargetInvalid("Task/project binding does not match")
+        if row['target_student_id'] != actor.id or row['task_assignee_id'] != actor.id:
+            raise TargetForbidden("Submission is restricted to the registered assigned student")
+        return SubmissionTarget(team_id, project_id, task_id, actor.id, row['target_folder_path'])
+
+    # Check current user existence in the same round trip as the first locked row.
+    project = (db.query(models.Project)
+               .join(models.User, models.User.id == actor.id)
+               .filter(models.Project.id == project_id, models.Project.team_id == team_id)
+               .populate_existing().with_for_update(read=True, of=models.Project).first())
+    if project is None and db.get(models.User, actor.id, populate_existing=True) is None:
+        raise TargetForbidden("Authenticated user required")
+    member = (db.query(models.TeamMember).filter_by(team_id=team_id, user_id=actor.id)
+              .populate_existing().with_for_update(read=True).first())
+    task = (db.query(models.Task).filter_by(id=task_id, team_id=team_id)
+            .populate_existing().with_for_update(read=True).first())
+    target = (db.query(models.TaskSubmissionTarget).filter_by(task_id=task_id)
+              .populate_existing().with_for_update(read=True).first())
+    if project is None or task is None:
+        raise TargetInvalid("Task/project/team does not match")
+    if member is None:
+        raise TargetForbidden("Current team membership required")
+    if target is None:
+        raise TargetConflict("Submission target is not configured")
+    if target.project_id != project_id:
+        raise TargetInvalid("Task/project binding does not match")
+    if target.student_id != actor.id or task.assignee_id != actor.id:
+        raise TargetForbidden("Submission is restricted to the registered assigned student")
+    return SubmissionTarget(team_id, project_id, task_id, actor.id, target.folder_path)
 
 
 def issue_permit(db, actor, team_id, project_id, task_id, session_id):
@@ -160,6 +276,8 @@ def submit(db, actor, team_id, project_id, task_id, payload, provider, *, before
             # 基準結合のcommit後に認可を再取得してから収集を始める。
             if lock_target(db, actor, team_id, project_id, task_id) != target:
                 raise ProviderUnavailable('Submission binding changed before collection')
+        # Collection may wait on an external RPC; do not hold authorization row locks across it.
+        db.rollback()
         receipt = provider.collect(SubmissionCollection(row_id, request_id, session_id, target))
         if (not isinstance(receipt, SubmissionSnapshot)
                 or receipt.submission_id != row_id or receipt.target != target

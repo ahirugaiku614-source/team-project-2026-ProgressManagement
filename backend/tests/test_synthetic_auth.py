@@ -1,12 +1,15 @@
 """合成認証を実SQLite台帳で検証する。Windowsでは所有者検査だけを明示的に置換する。"""
 import json
 import os
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 import sqlite3
 import subprocess
 import sys
 import tempfile
+import threading
 import unittest
+from unittest.mock import patch
 from uuid import uuid4
 
 from app.synthetic_auth import SyntheticAuth, SyntheticAuthDenied, password_record
@@ -65,6 +68,28 @@ class AuthenticationTests(unittest.TestCase):
         self.auth.revoke(token)
         with self.assertRaises(SyntheticAuthDenied):self.auth.verify_binding(editing,uid)
 
+    def test_snapshot_resume_serializes_login_revocation(self):
+        uid=self.accounts['A']['firebase_uid']
+        old=self.login();old_id=str(uuid4());self.auth.bind(old_id,self.auth.digest(old),uid)
+        captured=self.now+1
+        self.now+=901
+        new=self.login();new_id=str(uuid4());digest=self.auth.digest(new)
+        self.auth.bind(new_id,digest,uid)
+        started=threading.Event();finished=threading.Event();errors=[]
+        def revoke():
+            started.set()
+            try:self.auth.revoke(new)
+            except Exception as error:errors.append(error)
+            finally:finished.set()
+        with self.auth.snapshot_resume(old_id,new_id,digest,uid,captured,captured) as check:
+            thread=threading.Thread(target=revoke);thread.start()
+            self.assertTrue(started.wait(1))
+            self.assertFalse(finished.wait(0.1))
+            check()
+        thread.join(2)
+        self.assertFalse(thread.is_alive());self.assertEqual(errors,[])
+        with self.assertRaises(SyntheticAuthDenied):self.auth.verify_binding(new_id,uid)
+
     def test_other_account_cannot_bind(self):
         with self.assertRaises(SyntheticAuthDenied):
             self.auth.bind(str(uuid4()),self.auth.digest(self.login()),self.accounts['B']['firebase_uid'])
@@ -76,6 +101,53 @@ class AuthenticationTests(unittest.TestCase):
         for _ in range(5):
             with self.assertRaises(SyntheticAuthDenied):self.auth.login('A','wrong-password')
         with self.assertRaises(SyntheticAuthDenied):self.login()
+        self.now+=31
+        self.login()
+
+    def test_password_verification_does_not_block_another_login(self):
+        started=threading.Event();release=threading.Event();finished=threading.Event()
+        errors=[];tokens={}
+        import hashlib
+        verify=hashlib.pbkdf2_hmac
+        def delayed(*args,**kwargs):
+            if threading.current_thread().name=='synthetic-login-A':
+                started.set()
+                if not release.wait(5):raise RuntimeError('Aの検証待機が終了しません')
+            return verify(*args,**kwargs)
+        def login(label):
+            try:tokens[label]=self.login(label)
+            except Exception as error:errors.append(error)
+            finally:
+                if label=='B':finished.set()
+        with patch('app.synthetic_auth.hashlib.pbkdf2_hmac',side_effect=delayed):
+            first=threading.Thread(target=login,args=('A',),name='synthetic-login-A')
+            second=threading.Thread(target=login,args=('B',))
+            first.start()
+            try:
+                self.assertTrue(started.wait(3))
+                second.start()
+                self.assertTrue(finished.wait(3),'Aのパスワード検証中にBが完了しません')
+                self.assertEqual(errors,[])
+            finally:
+                release.set()
+                first.join(10)
+                if second.ident is not None:second.join(10)
+        self.assertFalse(first.is_alive())
+        self.assertFalse(second.is_alive())
+        self.assertEqual(errors,[])
+        self.assertEqual({label:self.auth.authenticate(token)['account'] for label,token in tokens.items()},
+                         {'A':'A','B':'B'})
+
+    def test_concurrent_failed_logins_still_apply_rate_limit(self):
+        def wrong_password():
+            try:self.auth.login('A','wrong-password')
+            except SyntheticAuthDenied:return
+            self.fail('誤ったパスワードが受理されました')
+        with ThreadPoolExecutor(max_workers=5) as pool:
+            list(pool.map(lambda _:wrong_password(),range(5)))
+        with patch('app.synthetic_auth.hashlib.pbkdf2_hmac') as verify:
+            with self.assertRaises(SyntheticAuthDenied):self.login()
+            verify.assert_not_called()
         self.now+=31
         self.login()
 

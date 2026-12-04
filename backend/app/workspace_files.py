@@ -19,6 +19,13 @@ from app.submission_provider import ProviderUnavailable
 from app.review_git import valid_path
 
 
+def mount_id(fd):
+    with open('/proc/self/fdinfo/' + str(fd), 'rb') as stream:
+        values = [line.split(b':', 1)[1].strip() for line in stream if line.startswith(b'mnt_id:')]
+    if len(values) != 1 or not values[0].isdigit():raise ProviderUnavailable('Mount identity unavailable')
+    return int(values[0])
+
+
 class MappedWorkspaces:
     """管理側の固定member×Project対応だけを選択する。HTTPから設定を追加しない。"""
     def __init__(self, adapters):
@@ -185,13 +192,7 @@ class LinuxWorkspaces:
     def scan(self, root):
         result = {};total = scanned = 0;device = os.fstat(root).st_dev
         deadline = time.monotonic() + 30
-        def mount_id(fd):
-            # st_devだけでは同一FSのbind mountを検出できない。FD自身のmount IDも
-            # 比較し、proc情報を読めない環境では安全と推測せず拒否する。
-            with open('/proc/self/fdinfo/' + str(fd), encoding='ascii') as stream:
-                values = [line.split(':', 1)[1].strip() for line in stream if line.startswith('mnt_id:')]
-            if len(values) != 1 or not values[0].isdigit():raise ProviderUnavailable('Mount identity unavailable')
-            return int(values[0])
+        # st_devだけでは同一FSのbind mountを検出できない。
         mount = mount_id(root)
         def walk(parent, prefix='', depth=0):
             nonlocal total, scanned

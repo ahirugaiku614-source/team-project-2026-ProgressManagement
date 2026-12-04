@@ -37,9 +37,12 @@ services:
     mem_limit: 512m
     cpus: 0.5
     read_only: true
-    # 任意の非root UIDでもimage既定の/var/run所有者に依存しない。
-    command: [postgres, -c, unix_socket_directories=/tmp]
-    tmpfs: ["/tmp:rw,noexec,nosuid,nodev,size=64m"]
+    # 公式entrypointのinit用psqlはPGHOSTを消去するため、libpq既定のsocketを使う。
+    # 専用tmpfsだけをDB UID所有0700にし、rootのRO解除やcapability追加はしない。
+    command: [postgres, -c, unix_socket_directories=/run/postgresql]
+    tmpfs:
+      - "/tmp:rw,noexec,nosuid,nodev,size=64m"
+      - "/run/postgresql:rw,noexec,nosuid,nodev,size=1m,uid=${POSTGRES_UID:?非rootDB UID},gid=${POSTGRES_GID:?DB GID},mode=0700"
     shm_size: 128m
   workspace-a:
     mem_limit: 192m

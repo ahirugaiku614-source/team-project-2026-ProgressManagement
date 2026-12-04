@@ -22,7 +22,7 @@ const row = { id: 9, project_id: 2, title: '表示を改善', submitted_by: 2, s
 const diff = { base_commit: row.base_commit, snapshot_commit: row.snapshot_commit, files: [{ path: 'src/main.txt', change: 'M', patch: '+合成テキスト', binary: false, truncated: false }] }
 const preview = { confirmation_id: CID, expires_at: '2099-01-01T00:00:00', changes: [{ path: 'src/main.txt', change: 'MODIFIED' }], no_change: false, main_differs: false, excluded_paths: [], excluded_policy_version: 1 }
 function memory() { const m = new Map(); return { getItem: k => m.get(k) || null, setItem: (k,v) => m.set(k,v), removeItem: k => m.delete(k), entries: m } }
-function fixture({ override, session = true, storage = memory(), clock = () => Date.parse('2026-01-01T00:00:00Z') } = {}) {
+function fixture({ override, session = true, storage = memory(), confirm = () => true, clock = () => Date.parse('2026-01-01T00:00:00Z') } = {}) {
   const s = initialState(), calls = []
   Object.assign(s, { me: { id: 1 }, teams: [{ id: 1, name: 'チームA' }], teamId: 1, projectId: 2, taskId: 3, membership: true,
     projects: [{ id: 2, name: 'Project A' }, { id: 8, name: 'Project B' }], tasks: [{ id: 3, title: '表示改善', assignee_id: 1 }],
@@ -55,7 +55,7 @@ function fixture({ override, session = true, storage = memory(), clock = () => D
     throw new Error('未定義の合成経路')
   }
   const m = createWorkflow({ request, state: s, storage, now: clock, makeId: () => REQUEST,
-    confirm: () => true, ...(session ? { sessionSource: async () => SESSION } : {}) })
+    confirm, ...(session ? { sessionSource: async () => SESSION } : {}) })
   return { s, m, calls, storage }
 }
 const posts = f => f.calls.filter(c => c.method === 'POST')
@@ -101,6 +101,8 @@ test('確認だけではChangeRequestを登録しない',async()=>{
 test('明示提出のときだけ固定確認IDで登録する',async()=>{
   const f=fixture();await f.m.preview();await f.m.submit()
   const sent=posts(f).filter(c=>c.path.endsWith('/change-request'));assert.equal(sent.length,1);assert.equal(sent[0].body.confirmation_id,CID)
+  assert.equal(posts(f).find(c=>c.path.endsWith('/preview')).body.editing_session_id,SESSION)
+  assert.equal(sent[0].body.editing_session_id,SESSION)
   assert.equal(f.s.result.change_request_id,9);assert.ok(f.s.message.includes('レビュー依頼'))
 })
 test('タイトル変更後は提出できず再確認を求める',async()=>{
@@ -159,6 +161,51 @@ test('最新版取得は管理側へ明示要求し通信失敗後に自動再�
   const f=fixture({override:c=>c.path.endsWith('/environment')?Promise.reject(new ApiError(0,'NETWORK_UNKNOWN')):undefined})
   await f.m.prepareEnvironment(true);await f.m.prepareEnvironment(true)
   assert.equal(posts(f).filter(c=>c.path.endsWith('/environment')).length,1)
+})
+
+test('結果不明を照会後、明示操作だけが同じIDと旧基準で再要求する',async()=>{
+  let attempts=0
+  const f=fixture({override:c=>{
+    if(c.path.endsWith('/requests/'+REQUEST))return {state:'UNKNOWN',outcome:'UNKNOWN',request_id:REQUEST}
+    if(c.path.endsWith('/environment') && c.method==='POST') {
+      attempts++
+      return attempts===1?Promise.reject(new ApiError(0,'NETWORK_UNKNOWN')):{state:'CONFIRMED',basis_id:D}
+    }
+  }})
+  await f.m.prepareEnvironment(true)
+  await f.m.checkEnvironment()
+  assert.equal(posts(f).length,1)
+  assert.equal(f.s.environmentRetry.request_id,REQUEST)
+  await f.m.retryEnvironment()
+  const sent=posts(f).filter(c=>c.path.endsWith('/environment'))
+  assert.equal(sent.length,2)
+  assert.deepEqual(sent[1].body,{request_id:REQUEST,previous_basis_id:BID,session_id:SESSION})
+  assert.equal(f.storage.getItem('changes:v1:1:1:2:3:environment'),null)
+})
+
+test('処理中や照会対象の変更では準備を再要求しない',async()=>{
+  const store=memory()
+  store.setItem('changes:v1:1:1:2:3:environment',JSON.stringify({request_id:REQUEST,previous_basis_id:BID}))
+  let state='PROCESSING'
+  const f=fixture({storage:store,override:c=>c.path.endsWith('/requests/'+REQUEST)
+    ?{state,outcome:'UNKNOWN',request_id:REQUEST}:undefined})
+  await f.m.checkEnvironment();await f.m.retryEnvironment();assert.equal(posts(f).length,0)
+  state='UNKNOWN';await f.m.checkEnvironment()
+  store.setItem('changes:v1:1:1:2:3:environment',JSON.stringify({request_id:CID,previous_basis_id:BID}))
+  await f.m.retryEnvironment();assert.equal(posts(f).length,0)
+  store.setItem('changes:v1:1:1:2:3:environment',JSON.stringify({request_id:REQUEST,previous_basis_id:BID}))
+  f.s.basis={id:CID,state:'ACTIVE'}
+  await f.m.retryEnvironment();assert.equal(posts(f).length,0)
+})
+
+test('再実行の確認を取り消すか編集セッションがない場合は送信しない',async()=>{
+  const store=memory()
+  store.setItem('changes:v1:1:1:2:3:environment',JSON.stringify({request_id:REQUEST,previous_basis_id:BID}))
+  const f=fixture({storage:store,confirm:()=>false,override:c=>c.path.endsWith('/requests/'+REQUEST)
+    ?{state:'UNKNOWN',outcome:'UNKNOWN',request_id:REQUEST}:undefined})
+  await f.m.checkEnvironment();await f.m.retryEnvironment();assert.equal(posts(f).length,0)
+  f.s.sessionConnected=false;await f.m.retryEnvironment();assert.equal(posts(f).length,0)
+  assert.ok(store.getItem('changes:v1:1:1:2:3:environment'))
 })
 
 test('準備後の再照会中にProjectを変えても旧成功表示を持ち越さない',async()=>{

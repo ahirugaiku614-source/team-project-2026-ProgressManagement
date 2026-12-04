@@ -1,5 +1,7 @@
 """合成専用appを組み立てる。通常appの認証依存・global状態は変更しない。"""
+from contextlib import contextmanager, ExitStack
 from datetime import datetime
+import logging
 import time
 
 from fastapi import Depends, FastAPI, HTTPException, Request, Security, APIRouter
@@ -83,15 +85,75 @@ def bound_sessions(db,auth,login_digest=None):
     from app.work_environment import SnapshotEditingSessions
     from app.submissions import lock_target
     from app.submission_provider import ProviderUnavailable
+    def verify_login_binding(evidence,session_id,target,actor_identity=None):
+        started=time.perf_counter()
+        try:
+            if actor_identity is None:
+                actor=db.get(models.User,target.student_id)
+                actor_identity=(actor.id,actor.firebase_uid) if actor is not None else None
+            if actor_identity is None or actor_identity[0]!=target.student_id:raise SyntheticAuthDenied()
+            end=auth.verify_binding(session_id,actor_identity[1])
+            if end<=int(time.time()):raise SyntheticAuthDenied()
+        except Exception:raise ProviderUnavailable('Synthetic editing session is unavailable') from None
+        finally:
+            elapsed_ms=(time.perf_counter()-started)*1000
+            if elapsed_ms>=100:
+                logging.getLogger(__name__).warning(
+                    'Synthetic login binding verification elapsed_ms=%.1f',elapsed_ms)
+        return evidence
     class BoundSessions(SnapshotEditingSessions):
         def verify(self,target,session_id,generation):
             evidence=super().verify(target,session_id,generation)
-            actor=db.get(models.User,target.student_id)
-            try:
-                end=auth.verify_binding(session_id,actor.firebase_uid)
-                if end<=int(time.time()):raise SyntheticAuthDenied()
-            except Exception:raise ProviderUnavailable('Synthetic editing session is unavailable') from None
-            return evidence
+            return verify_login_binding(evidence,session_id,target)
+
+        def verify_workspace(self,workspace_id,session_id,*,records=None):
+            actor_identity=(records[2].id,records[2].firebase_uid) if records is not None else None
+            evidence=super().verify_workspace(workspace_id,session_id,records=records)
+            return verify_login_binding(evidence,session_id,evidence.target,actor_identity)
+
+        @contextmanager
+        def resume_snapshot(self,target,actor,basis,source,session_id):
+            import calendar
+            if (login_digest is None or source.editing_session_id==session_id
+                    or source.state!='SUBMITTED' or source.submitted_at is None):
+                raise ProviderUnavailable('Snapshot resume unavailable')
+            fields=('id','student_id','team_id','project_id','task_id','folder_path','request_id',
+                    'editing_session_id','permit_id','permit_digest','state','git_ref','commit_id',
+                    'file_count','total_bytes','created_at','submitted_at')
+            expected=tuple(getattr(source,name) for name in fields)
+            def check_sessions():
+                rows=(db.query(models.WorkEditingSession)
+                    .filter(models.WorkEditingSession.id.in_([source.editing_session_id,session_id]))
+                    .order_by(models.WorkEditingSession.id).with_for_update().populate_existing().all())
+                by_id={row.id:row for row in rows}
+                old=by_id.get(source.editing_session_id)
+                now=datetime.utcnow()
+                if (old is None or old.capture_policy!=self.capture_policy or old.revoked_at is not None
+                        or old.basis_id!=basis.id or old.member_id!=actor.id
+                        or not source.created_at<=source.submitted_at<old.expires_at<=now):
+                    raise ProviderUnavailable('Snapshot source session unavailable')
+                current=(db.query(models.TaskSubmission).filter_by(id=source.id)
+                         .with_for_update().populate_existing().first())
+                if current is None or tuple(getattr(current,name) for name in fields)!=expected:
+                    raise ProviderUnavailable('Snapshot source changed')
+                evidence=SnapshotEditingSessions.verify(self,target,session_id,basis.source_generation)
+                if (evidence.basis_id,evidence.workspace_id)!=(basis.id,basis.workspace_id):
+                    raise ProviderUnavailable('Snapshot resume binding unavailable')
+            check_sessions()
+            started_at=calendar.timegm(source.created_at.utctimetuple())
+            captured_at=calendar.timegm(source.submitted_at.utctimetuple())
+            with ExitStack() as stack:
+                try:
+                    check_login=stack.enter_context(auth.snapshot_resume(source.editing_session_id,session_id,
+                        login_digest,actor.firebase_uid,started_at,captured_at))
+                except SyntheticAuthDenied:
+                    raise ProviderUnavailable('Snapshot login unavailable') from None
+                def check():
+                    check_sessions()
+                    try:check_login()
+                    except SyntheticAuthDenied:raise ProviderUnavailable('Snapshot login unavailable') from None
+                check()
+                yield check
 
         def open(self,actor,basis):
             if login_digest is None:raise ProviderUnavailable('Synthetic login is required')

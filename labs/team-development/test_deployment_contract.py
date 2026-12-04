@@ -48,13 +48,36 @@ def strict_tmpfs(value):
 
 class TemplateTests(unittest.TestCase):
     @unittest.skipUnless(yaml is not None,'Requires PyYAML for offline YAML interpretation')
+    def test_ingress_proposal_keeps_private_networks_internal(self):
+        value=yaml.safe_load((ROOT/'compose.yaml').read_text(encoding='utf-8'))
+        for name in ('manager','member-a','member-b'):
+            self.assertTrue(value['networks'][name]['internal'])
+        self.assertFalse(value['networks']['ingress']['internal'])
+        self.assertEqual(value['networks']['ingress']['driver_opts']['com.docker.network.bridge.enable_ip_masquerade'],'false')
+
+    @unittest.skipUnless(yaml is not None,'Requires PyYAML for offline YAML interpretation')
+    def test_postgres_init_client_uses_default_private_socket(self):
+        # 公式entrypointはPGHOSTを消去する。サーバーもlibpq既定のsocketへ揃え、
+        # RO rootの例外は専用UID/GID所有0700の小さなtmpfsだけに限定する。
+        db=yaml.safe_load((ROOT/'stage10c.yaml').read_text(encoding='utf-8'))['services']['db']
+        socket=next(value.split('=',1)[1] for value in db['command'] if value.startswith('unix_socket_directories='))
+        self.assertEqual(socket,'/run/postgresql')
+        self.assertTrue(db['read_only'])
+        self.assertEqual(db['tmpfs'][1],'/run/postgresql:rw,noexec,nosuid,nodev,size=1m,uid=${POSTGRES_UID:?非rootDB UID},gid=${POSTGRES_GID:?DB GID},mode=0700')
+
+    @unittest.skipUnless(yaml is not None,'Requires PyYAML for offline YAML interpretation')
     def test_all_stage10_yaml_tmpfs_are_single_strings(self):
         class Loader(yaml.SafeLoader):pass
         Loader.add_constructor('!override',lambda loader,node:loader.construct_sequence(node))
         def walk(value):
             if isinstance(value,dict):
                 for key,item in value.items():
-                    if key=='tmpfs':strict_tmpfs(item)
+                    if key=='tmpfs':
+                        if len(item)==2:
+                            self.assertEqual(value.get('command'),['postgres','-c','unix_socket_directories=/run/postgresql'])
+                            strict_tmpfs(item[:1])
+                            self.assertEqual(item[1],'/run/postgresql:rw,noexec,nosuid,nodev,size=1m,uid=${POSTGRES_UID:?非rootDB UID},gid=${POSTGRES_GID:?DB GID},mode=0700')
+                        else:strict_tmpfs(item)
                     else:walk(item)
             elif isinstance(value,list):
                 for item in value:walk(item)
@@ -76,12 +99,33 @@ class TemplateTests(unittest.TestCase):
 
 @unittest.skipUnless(shutil.which('docker'),'Requires Docker Compose config CLI; no daemon needed')
 class ComposeTests(unittest.TestCase):
+    def test_only_tls_gateway_joins_ingress_proposal(self):
+        services=composed()
+        self.assertIn('ingress',services['gateway']['networks'])
+        for name,service in services.items():
+            if name!='gateway':self.assertNotIn('ingress',service.get('networks',{}))
+        self.assertEqual(len(services['gateway']['ports']),1)
+        self.assertEqual(services['gateway']['ports'][0]['host_ip'],'127.0.0.1')
+        self.assertEqual(services['gateway']['ports'][0]['target'],8443)
+
+    def test_postgres_init_socket_matches_merged_server(self):
+        db=composed()['db']
+        self.assertIn('unix_socket_directories=/run/postgresql',db['command'])
+        uid,gid=db['user'].split(':')
+        self.assertEqual(db['tmpfs'][1],f'/run/postgresql:rw,noexec,nosuid,nodev,size=1m,uid={uid},gid={gid},mode=0700')
+        self.assertTrue(db['read_only'])
+        self.assertEqual(db['cap_drop'],['ALL'])
+
     def test_merged_tmpfs_sizes_and_flags(self):
         services=composed()
         expected={'backend':128,'db':64,'workspace-a':32,'workspace-b':32,'collector-a':16,'collector-b':16,
             'member-a':64,'member-b':64,'gateway':16}
         for name,size in expected.items():
-            self.assertEqual(services[name]['tmpfs'],[f'/tmp:rw,noexec,nosuid,nodev,size={size}m'],name)
+            actual=services[name]['tmpfs']
+            if name=='db':
+                self.assertEqual(len(actual),2)
+                actual=actual[:1]
+            self.assertEqual(actual,[f'/tmp:rw,noexec,nosuid,nodev,size={size}m'],name)
 
     def test_isolation_and_groups_survive_merge(self):
         services=composed()
@@ -133,6 +177,40 @@ class ComposeTests(unittest.TestCase):
             self.assertEqual(settings,configs['socket-gateway.json'])
             from app.editor_socket_gateway import SocketGateway
             SocketGateway(settings['targets'],settings['origin'],lambda *_:False,upstream_cookie_names=settings['upstream_cookie_names'])
+
+
+class EditorCookieProxyTests(unittest.TestCase):
+    def test_browser_supplied_base_does_not_duplicate_cookie_workspace(self):
+        # code-serverのinline JSがhrefを補完すると、upstreamは既にworkspace限定の
+        # Pathを返す。HTTPクライアントでhrefを空にした場合とは両方を区別する。
+        from render_gateway import render
+        a='11111111-1111-4111-8111-111111111111'
+        b='22222222-2222-4222-8222-222222222222'
+        text=render((ROOT/'nginx.conf.template').read_text(encoding='utf-8'),a,b)
+        for workspace in (a,b):
+            block=text.split('location /code-server/'+workspace+'/ {',1)[1].split('\n    }',1)[0]
+            source,destination=re.search(r'proxy_cookie_path\s+(\S+)\s+(\S+);',block).groups()
+            def rewritten(path):
+                if source.startswith('~'):
+                    return re.sub(source[1:],lambda _:destination,path,count=1)
+                return destination+path[len(source):] if path.startswith(source) else path
+            scoped='/code-server/'+workspace
+            self.assertEqual(rewritten('/'),scoped+'/')
+            self.assertEqual(rewritten(scoped),scoped)
+            self.assertEqual(rewritten(scoped+'/'),scoped+'/')
+
+    def test_both_members_keep_auth_gate_and_tls_only_editor_cookie(self):
+        template=(ROOT/'nginx.conf.template').read_text(encoding='utf-8')
+        for label in ('A','B'):
+            marker='location /code-server/${WORKSPACE_'+label+'_ID}/ {'
+            block=template.split(marker,1)[1].split('\n    }',1)[0]
+            self.assertIn('auth_request /_editor_'+label.lower()+'_auth;',block)
+            self.assertIn('proxy_cookie_path ~^/$ /code-server/${WORKSPACE_'+label+'_ID}/;',block)
+            self.assertIn('proxy_cookie_flags code-server-session secure httponly;',block)
+            self.assertIn('proxy_set_header X-Forwarded-Proto https;',block)
+            self.assertIn('proxy_set_header X-Forwarded-Host $http_host;',block)
+        self.assertNotIn('location /static/',template)
+        self.assertNotIn('location /_static/',template)
 
 
 if __name__=='__main__':unittest.main()

@@ -6,11 +6,13 @@
 """
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
+import logging
 import time
 from uuid import uuid4
 
 from app import models
 from app.submissions import lock_target
+from app.submission_scope import SubmissionTarget
 from app.submission_authorization import VerifiedSession
 from app.submission_provider import ProviderUnavailable
 from app.task_review import TaskReviewError
@@ -42,9 +44,23 @@ class EditingSessions:
         self.db = db
         self.authority = authority or DeniedAuthority()
         self.clock = clock
+        # 通常の収集・提出・session発行は従来の排他ロック。読取りgateの構築時だけ
+        # 管理側が共有ロック関数を設定し、本人・現在認可の検査内容は変えない。
+        self.target_locker = lock_target
 
     def verify(self, target, session_id, generation):
         row, basis = self.identity(target, session_id, generation)
+        return self._verify_records(target, row, basis, generation)
+
+    def verify_workspace(self, workspace_id, session_id, *, records=None):
+        target, row, basis = (
+            self.identity_for_workspace(workspace_id, session_id)
+            if records is None else
+            self._identity_for_workspace_records(workspace_id, session_id, records)
+        )
+        return self._verify_records(target, row, basis, basis.source_generation)
+
+    def _verify_records(self, target, row, basis, generation):
         now = int(self.clock())
         challenge = str(uuid4())
         proof = self.authority.inspect(row.id, basis, challenge)
@@ -63,19 +79,87 @@ class EditingSessions:
 
     def identity(self, target, session_id, generation):
         """両方式で同じ本人・対象・世代・期限・失効を確認する。dirtyとは別の契約。"""
-        row = self.db.get(models.WorkEditingSession, session_id, populate_existing=True)
+        row, basis = self._identity_records(session_id)
+        return self._validate_identity(target, row, basis, generation)
+
+    def identity_for_workspace(self, workspace_id, session_id):
+        records = (self.db.query(models.WorkEditingSession, models.WorkBasis, models.User)
+                   .outerjoin(models.WorkBasis, models.WorkEditingSession.basis_id == models.WorkBasis.id)
+                   .outerjoin(models.User, models.WorkEditingSession.member_id == models.User.id)
+                   .filter(models.WorkEditingSession.id == session_id)
+                   .populate_existing().first())
+        return self._identity_for_workspace_records(workspace_id, session_id, records)
+
+    def _identity_for_workspace_records(self, workspace_id, session_id, records):
+        if records is None:
+            raise ProviderUnavailable('Editing session unavailable')
+        row, basis, actor = records
+        now = int(self.clock())
+        if (row is None or row.id != session_id or row.capture_policy != self.capture_policy
+                or row.revoked_at is not None or row.expires_at <= datetime.utcfromtimestamp(now)):
+            raise ProviderUnavailable('Editing session unavailable')
+        if basis is None:
+            raise ProviderUnavailable('Editing basis unavailable')
+        if basis.workspace_id != workspace_id:
+            raise ProviderUnavailable('Editing workspace unavailable')
+        if actor is None:
+            raise ProviderUnavailable('Editing basis unavailable')
+        target = SubmissionTarget(basis.team_id, basis.project_id, basis.task_id,
+                                  basis.member_id, basis.folder_path)
+        row, basis = self._validate_identity(target, row, basis, basis.source_generation, actor)
+        if basis.workspace_id != workspace_id:
+            raise ProviderUnavailable('Editing workspace unavailable')
+        return target, row, basis
+
+    def _identity_records(self, session_id):
+        records = (self.db.query(models.WorkEditingSession, models.WorkBasis)
+                   .outerjoin(models.WorkBasis, models.WorkEditingSession.basis_id == models.WorkBasis.id)
+                   .filter(models.WorkEditingSession.id == session_id)
+                   .populate_existing().first())
+        if records is None:
+            raise ProviderUnavailable('Editing session unavailable')
+        row, basis = records
         now = int(self.clock())
         if (row is None or row.capture_policy != self.capture_policy
                 or row.revoked_at is not None or row.expires_at <= datetime.utcfromtimestamp(now)):
             raise ProviderUnavailable('Editing session unavailable')
-        basis = self.db.get(models.WorkBasis, row.basis_id, populate_existing=True)
-        actor = self.db.get(models.User, row.member_id)
+        if basis is None:
+            raise ProviderUnavailable('Editing basis unavailable')
+        return row, basis
+
+    def _validate_identity(self, target, row, basis, generation, actor=None):
+        if actor is None:
+            actor = self.db.get(models.User, row.member_id)
         if basis is None or actor is None or basis.state != 'ACTIVE' or basis.member_id != row.member_id:
             raise ProviderUnavailable('Editing basis unavailable')
-        current = lock_target(self.db, actor, basis.team_id, basis.project_id, basis.task_id)
-        if basis.state != 'ACTIVE':raise ProviderUnavailable('Editing basis revoked')
-        revision = self.db.get(models.WorkWorkspaceRevision, basis.workspace_id, populate_existing=True)
-        if current != target or current.folder_path != basis.folder_path or basis.source_generation != generation or revision is None or revision.generation != generation:
+        target_lock_started = time.perf_counter()
+        current = self.target_locker(self.db, actor, basis.team_id, basis.project_id, basis.task_id)
+        target_lock_ms = (time.perf_counter() - target_lock_started) * 1000
+        refresh_started = time.perf_counter()
+        records = (self.db.query(models.WorkEditingSession, models.WorkBasis, models.WorkWorkspaceRevision)
+                   .outerjoin(models.WorkBasis, models.WorkEditingSession.basis_id == models.WorkBasis.id)
+                   .outerjoin(models.WorkWorkspaceRevision,
+                              models.WorkWorkspaceRevision.workspace_id == models.WorkBasis.workspace_id)
+                   .filter(models.WorkEditingSession.id == row.id)
+                   .populate_existing().first())
+        refresh_ms = (time.perf_counter() - refresh_started) * 1000
+        if max(target_lock_ms, refresh_ms) >= 100:
+            logging.getLogger(__name__).warning(
+                'Editor identity database substage target_lock_ms=%.1f refresh_ms=%.1f',
+                target_lock_ms, refresh_ms)
+        if records is None:
+            raise ProviderUnavailable('Editing session unavailable')
+        row, basis, revision = records
+        if basis is None:
+            raise ProviderUnavailable('Editing basis unavailable')
+        now = int(self.clock())
+        if (row.capture_policy != self.capture_policy or row.revoked_at is not None
+                or row.expires_at <= datetime.utcfromtimestamp(now)):
+            raise ProviderUnavailable('Editing session unavailable')
+        if row.member_id != actor.id or basis.state != 'ACTIVE' or basis.member_id != row.member_id:
+            raise ProviderUnavailable('Editing basis revoked')
+        if (row.basis_id != basis.id or current != target or current.folder_path != basis.folder_path
+                or basis.source_generation != generation or revision is None or revision.generation != generation):
             raise ProviderUnavailable('Editing binding unavailable')
         return row, basis
 
@@ -108,6 +192,16 @@ class SnapshotEditingSessions(EditingSessions):
         from app.submission_authorization import SnapshotSession
         row, basis = self.identity(target, session_id, generation)
         return SnapshotSession(target, row.id, generation,
+            int(row.expires_at.replace(tzinfo=timezone.utc).timestamp()),basis.id,basis.workspace_id)
+
+    def verify_workspace(self, workspace_id, session_id, *, records=None):
+        from app.submission_authorization import SnapshotSession
+        target, row, basis = (
+            self.identity_for_workspace(workspace_id, session_id)
+            if records is None else
+            self._identity_for_workspace_records(workspace_id, session_id, records)
+        )
+        return SnapshotSession(target, row.id, basis.source_generation,
             int(row.expires_at.replace(tzinfo=timezone.utc).timestamp()),basis.id,basis.workspace_id)
 
     def open(self, actor, basis):

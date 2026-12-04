@@ -13,13 +13,7 @@ from app.submission_rpc import strict_json,target_from,encode_files,decode_files
 from app.submission_collection import collect_task,CollectionOps
 from app.submission_folders import ManagedTaskRoot
 from app.worker_sandbox import restrict_filesystem
-
-
-def mount_id(fd):
-    with open('/proc/self/fdinfo/'+str(fd),encoding='ascii') as stream:
-        values=[line.split(':',1)[1].strip() for line in stream if line.startswith('mnt_id:')]
-    if len(values)!=1 or not values[0].isdigit():raise RuntimeError('Mount identity unavailable')
-    return int(values[0])
+from app.workspace_files import mount_id
 
 
 class ReadonlyCollectionOps(CollectionOps):

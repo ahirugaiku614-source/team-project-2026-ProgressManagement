@@ -47,8 +47,15 @@ http {
       proxy_set_header Host $host;
       proxy_set_header Upgrade $http_upgrade;
       proxy_set_header Connection $connection_upgrade;
+      proxy_set_header X-Forwarded-Proto https;
+      proxy_set_header X-Forwarded-Host $http_host;
       proxy_read_timeout 60s;
-      proxy_cookie_path / /code-server/${WORKSPACE_A_ID}/;
+      # code-serverのブラウザーJSは既にworkspace付きPathを指定する。
+      # '/' の完全一致だけを補完し、既存Pathへworkspaceを二重付加しない。
+      proxy_cookie_path ~^/$ /code-server/${WORKSPACE_A_ID}/;
+      # upstreamは内部HTTPでも、ブラウザーへ返す編集CookieはTLS専用に限定する。
+      # Cookie名を限定し、管理側CookieのPathや既存SameSite方針は変更しない。
+      proxy_cookie_flags code-server-session secure httponly;
     }
     location /code-server/${WORKSPACE_B_ID}/ {
       error_page 418 = @member_b_socket;
@@ -59,8 +66,11 @@ http {
       proxy_set_header Host $host;
       proxy_set_header Upgrade $http_upgrade;
       proxy_set_header Connection $connection_upgrade;
+      proxy_set_header X-Forwarded-Proto https;
+      proxy_set_header X-Forwarded-Host $http_host;
       proxy_read_timeout 60s;
-      proxy_cookie_path / /code-server/${WORKSPACE_B_ID}/;
+      proxy_cookie_path ~^/$ /code-server/${WORKSPACE_B_ID}/;
+      proxy_cookie_flags code-server-session secure httponly;
     }
     # WebSocketは新規接続だけのauth_requestで終わらせず、専用gatewayへ渡す。
     # gateway自身が最初と継続中の両方でFastAPIを検証する。
