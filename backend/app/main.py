@@ -126,7 +126,7 @@ def get_user_tasks(
     if not user:
         raise HTTPException(status_code=404, detail="User not found")
 
-    tasks = db.query(models.Task).filter(models.Task.user_id == user.id).all()
+    tasks = db.query(models.Task).filter(models.Task.user_id == user.id, models.Task.team_id.is_(None)).all()
     return tasks
 
 # --- タスク更新 (PUT /api/tasks/{task_id}) ---
@@ -142,7 +142,7 @@ def update_task(
     if not user:
         raise HTTPException(status_code=404, detail="User not found")
 
-    task = db.query(models.Task).filter(models.Task.id == task_id, models.Task.user_id == user.id).first()
+    task = db.query(models.Task).filter(models.Task.id == task_id, models.Task.user_id == user.id, models.Task.team_id.is_(None)).first()
     if not task:
         raise HTTPException(status_code=404, detail="Task not found")
 
@@ -166,7 +166,7 @@ def delete_task(
     if not user:
         raise HTTPException(status_code=404, detail="User not found")
 
-    task = db.query(models.Task).filter(models.Task.id == task_id, models.Task.user_id == user.id).first()
+    task = db.query(models.Task).filter(models.Task.id == task_id, models.Task.user_id == user.id, models.Task.team_id.is_(None)).first()
     if not task:
         raise HTTPException(status_code=404, detail="Task not found")
 
@@ -706,6 +706,16 @@ def get_change_request_integration(
     return integration_operation(lambda: db.query(models.ChangeRequestIntegration).filter_by(change_request_id=row.id).first())
 
 
+def validate_task_project(db: Session, team_id: int, project_id: int | None):
+    if project_id is not None:
+        project = db.query(models.Project).filter(
+            models.Project.id == project_id,
+            models.Project.team_id == team_id,
+        ).first()
+        if not project:
+            raise HTTPException(status_code=404, detail="Project not found in this team")
+
+
 #チーム共有タスク作成 (POST /api/teams/{team_id}/tasks)
 @app.post(
     "/api/teams/{team_id}/tasks",
@@ -769,6 +779,8 @@ def create_team_task(
             detail="Invalid task status."
         )
 
+    validate_task_project(db, team_id, task_in.project_id)
+
     # タスクを作成
     new_task = models.Task(
         title=task_in.title,
@@ -776,7 +788,10 @@ def create_team_task(
         status=task_status,
         user_id=user.id,
         team_id=team_id,
-        assignee_id=task_in.assignee_id
+        assignee_id=task_in.assignee_id,
+        project_id=task_in.project_id,
+        start_date=task_in.start_date,
+        due_date=task_in.due_date,
     )
 
     db.add(new_task)
@@ -792,6 +807,7 @@ def create_team_task(
 )
 def get_team_tasks(
     team_id: int,
+    project_id: int | None = Query(default=None, gt=0),
     current_user: dict = Depends(verify_firebase_token),
     db: Session = Depends(get_db),
 ):
@@ -826,9 +842,11 @@ def get_team_tasks(
         )
 
     # チームに所属するタスクを取得
-    tasks = db.query(models.Task).filter(
-        models.Task.team_id == team_id
-    ).order_by(models.Task.created_at.desc()).all()
+    validate_task_project(db, team_id, project_id)
+    query = db.query(models.Task).filter(models.Task.team_id == team_id)
+    if project_id is not None:
+        query = query.filter(models.Task.project_id == project_id)
+    tasks = query.order_by(models.Task.created_at.desc(), models.Task.id.desc()).all()
 
     return tasks
 
@@ -901,11 +919,23 @@ def update_team_task(
             detail="Invalid task status."
         )
 
+    # 旧クライアントが新しい項目を省略した場合は既存値を保持する。
+    fields = task_in.model_fields_set
+    project_id = task_in.project_id if "project_id" in fields else task.project_id
+    start_date = task_in.start_date if "start_date" in fields else task.start_date
+    due_date = task_in.due_date if "due_date" in fields else task.due_date
+    validate_task_project(db, team_id, project_id)
+    if start_date is not None and due_date is not None and start_date > due_date:
+        raise HTTPException(status_code=422, detail="Due date must be on or after start date")
+
     # タスク情報を更新
     task.title = task_in.title
     task.description = task_in.description
     task.status = task_status
     task.assignee_id = task_in.assignee_id
+    task.project_id = project_id
+    task.start_date = start_date
+    task.due_date = due_date
 
     db.commit()
     db.refresh(task)

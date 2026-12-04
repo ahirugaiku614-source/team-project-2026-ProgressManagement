@@ -1,15 +1,26 @@
-from pydantic import BaseModel, EmailStr, Field, field_validator
-from typing import Literal, Optional
-from datetime import datetime
-from uuid import UUID
-from pydantic import ConfigDict
 
+from pydantic import (
+    BaseModel,
+    EmailStr,
+    Field,
+    field_validator,
+    model_validator,
+    ConfigDict,
+)
+from typing import Literal, Optional
+from datetime import datetime, date
+from uuid import UUID
+
+
+# ユーザー情報
 class UserBase(BaseModel):
     email: EmailStr
     name: Optional[str] = None
 
+
 class UserCreate(UserBase):
     firebase_uid: str
+
 
 class UserResponse(UserBase):
     id: int
@@ -19,13 +30,17 @@ class UserResponse(UserBase):
     class Config:
         from_attributes = True
 
+
+# 個人タスク
 class TaskBase(BaseModel):
     title: str
     description: Optional[str] = None
-    status: str = "todo"  # todo, in_progress, done
+    status: str = "todo"
+
 
 class TaskCreate(TaskBase):
     pass
+
 
 class TaskResponse(TaskBase):
     id: int
@@ -35,11 +50,14 @@ class TaskResponse(TaskBase):
     class Config:
         from_attributes = True
 
+
+# チーム作成
 class TeamCreate(BaseModel):
     name: str
     description: Optional[str] = None
 
 
+# プロジェクト作成
 class ProjectCreate(BaseModel):
     name: str = Field(min_length=1, max_length=100)
     description: Optional[str] = None
@@ -50,6 +68,7 @@ class ProjectCreate(BaseModel):
         return value.strip() if isinstance(value, str) else value
 
 
+# プロジェクト情報
 class ProjectResponse(BaseModel):
     id: int
     name: str
@@ -76,6 +95,7 @@ class ProjectWorkspaceState(ProjectRepositoryState):
 class ChangeRequestCreate(BaseModel):
     # 他人のユーザーID・パス・Gitコマンドなどの余計な入力も受け付けない。
     model_config = ConfigDict(extra="forbid")
+
     request_key: UUID
     title: str = Field(min_length=1, max_length=200)
     description: Optional[str] = Field(default=None, max_length=10000)
@@ -90,13 +110,18 @@ class ChangeRequestCreate(BaseModel):
     def validate_utf8(cls, value):
         if value is not None:
             value.encode("utf-8")
-            if any(ord(c) < 32 and c not in "\n\r\t" or ord(c) == 127 for c in value):
+            if any(
+                ord(c) < 32 and c not in "\n\r\t"
+                or ord(c) == 127
+                for c in value
+            ):
                 raise ValueError("Control characters are not allowed.")
         return value
 
 
 class ChangeRequestResponse(BaseModel):
     model_config = ConfigDict(from_attributes=True)
+
     id: int
     project_id: int
     submitted_by: int
@@ -110,9 +135,13 @@ class ChangeRequestResponse(BaseModel):
     git_ref: str
     created_at: datetime
     updated_at: datetime
-    # 既存のキー・意味は維持し、この5項目だけを追加する。
-    # 古い依頼は判定レコードがないため、PENDINGとnullが返る。
-    review_decision: Literal["PENDING", "APPROVED", "CHANGES_REQUESTED"] = "PENDING"
+
+    review_decision: Literal[
+        "PENDING",
+        "APPROVED",
+        "CHANGES_REQUESTED"
+    ] = "PENDING"
+
     reviewer_id: Optional[int] = None
     reviewer_name: Optional[str] = None
     reviewed_at: Optional[datetime] = None
@@ -127,22 +156,26 @@ class ChangeRequestApprove(BaseModel):
 class ChangeRequestChanges(BaseModel):
     """差し戻しは理由だけを受け付け、判定者・判定日時はサーバーが決める。"""
     model_config = ConfigDict(extra="forbid")
+
     reason: str = Field(min_length=1, max_length=2000)
 
     @field_validator("reason", mode="before")
     @classmethod
     def trim_reason(cls, value):
-        # 先に空白を除くことで、見た目が空の理由や空白だけの2000文字を受け付けない。
         return value.strip() if isinstance(value, str) else value
 
     @field_validator("reason")
     @classmethod
     def validate_reason_text(cls, value):
-        # PostgreSQLで保存できないNUL、不正Unicode等をDB操作前に弾く。
-        # 改行・タブを含む複数行の理由は許可する。
         value.encode("utf-8")
-        if any((ord(c) < 32 and c not in "\n\r\t") or ord(c) == 127 for c in value):
+
+        if any(
+            (ord(c) < 32 and c not in "\n\r\t")
+            or ord(c) == 127
+            for c in value
+        ):
             raise ValueError("Control characters are not allowed.")
+
         return value
 
 
@@ -154,6 +187,7 @@ class ChangeRequestIntegrate(BaseModel):
 class ChangeRequestIntegrationResponse(BaseModel):
     """PREPAREDを未統合と断定しない。再送でGitを照合してから確定する。"""
     model_config = ConfigDict(from_attributes=True)
+
     change_request_id: int
     project_id: int
     operation_id: UUID
@@ -193,11 +227,12 @@ class TeamResponse(BaseModel):
         from_attributes = True
 
 
-# 招待コードによるチーム参加時の入力データ
+# 招待コードによるチーム参加
 class TeamJoinRequest(BaseModel):
     invite_code: str
 
-# チームメンバー情報の返却データ
+
+# チームメンバー情報
 class TeamMemberResponse(BaseModel):
     user_id: int
     name: Optional[str] = None
@@ -208,26 +243,90 @@ class TeamMemberResponse(BaseModel):
     class Config:
         from_attributes = True
 
-# チームタスク作成時の入力データ
+
+# ==========================================
+# スケジュール・チームタスク管理
+# ==========================================
+
+# チームタスク作成・更新時の入力データ
 class TeamTaskCreate(BaseModel):
     title: str
     description: Optional[str] = None
+
+    # TODO / IN_PROGRESS / DONE
     status: str = "TODO"
+
+    # 担当者
     assignee_id: Optional[int] = None
+
+    # 所属プロジェクト
+    project_id: Optional[int] = Field(default=None, gt=0)
+
+    # 作業開始日
+    start_date: Optional[date] = None
+
+    # 作業終了予定日
+    due_date: Optional[date] = None
+
+    # タスク名の入力チェック
+    @field_validator("title")
+    @classmethod
+    def validate_title(cls, value):
+        value = value.strip()
+
+        if not value:
+            raise ValueError("タスク名を入力してください。")
+
+        return value
+
+    # 開始日と終了予定日のチェック
+    @model_validator(mode="after")
+    def validate_schedule_dates(self):
+        if (
+            self.start_date is not None
+            and self.due_date is not None
+            and self.start_date > self.due_date
+        ):
+            raise ValueError(
+                "終了予定日は開始日以降に設定してください。"
+            )
+
+        return self
 
 
 # チームタスクの返却データ
 class TeamTaskResponse(BaseModel):
+    model_config = ConfigDict(from_attributes=True)
+
     id: int
     title: str
     description: Optional[str] = None
     status: str
+
+    # 作成者
     user_id: int
+
+    # 所属チーム
     team_id: int
+
+    # 所属プロジェクト
+    project_id: Optional[int] = None
+
+    # 担当者
     assignee_id: Optional[int] = None
+
+    # 作業期間
+    start_date: Optional[date] = None
+    due_date: Optional[date] = None
+
+    # 作成・更新日時
     created_at: datetime
     updated_at: datetime
 
+
+# ==========================================
+# コードファイル管理
+# ==========================================
 
 # コードファイル作成・更新用
 class CodeFileCreate(BaseModel):

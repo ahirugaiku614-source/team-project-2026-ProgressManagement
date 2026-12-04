@@ -1,4 +1,3 @@
-
 from sqlalchemy import (
     Column,
     Integer,
@@ -6,6 +5,7 @@ from sqlalchemy import (
     Text,
     ForeignKey,
     DateTime,
+    Date,
     Enum,
     UniqueConstraint,
     CheckConstraint,
@@ -254,12 +254,23 @@ class TeamMember(Base):
 
 
 # タスクテーブル
+# タスクテーブル
 class Task(Base):
     __tablename__ = "tasks"
 
+    __table_args__ = (
+        CheckConstraint(
+            "start_date IS NULL OR due_date IS NULL "
+            "OR start_date <= due_date",
+            name="ck_tasks_schedule_dates",
+        ),
+    )
+
     id = Column(Integer, primary_key=True, index=True)
+
     title = Column(String, nullable=False)
     description = Column(Text, nullable=True)
+
     status = Column(
         Enum(TaskStatus),
         default=TaskStatus.TODO,
@@ -273,35 +284,77 @@ class Task(Base):
         nullable=False,
     )
 
-    # チームと担当者（任意）
+    # 所属チーム
     team_id = Column(
         Integer,
         ForeignKey("teams.id"),
         nullable=True,
     )
+
+    # 所属プロジェクト
+    project_id = Column(
+        Integer,
+        ForeignKey("projects.id"),
+        nullable=True,
+        index=True,
+    )
+
+    # タスクの担当者
     assignee_id = Column(
         Integer,
         ForeignKey("users.id"),
         nullable=True,
     )
 
-    created_at = Column(DateTime, default=datetime.utcnow)
+    # 作業開始日
+    start_date = Column(
+        Date,
+        nullable=True,
+    )
+
+    # 作業終了予定日
+    due_date = Column(
+        Date,
+        nullable=True,
+    )
+
+    # タスクの作成日時
+    created_at = Column(
+        DateTime,
+        default=datetime.utcnow,
+    )
+
+    # タスクの更新日時
     updated_at = Column(
         DateTime,
         default=datetime.utcnow,
         onupdate=datetime.utcnow,
     )
 
+    # 作成者との関連付け
     owner = relationship(
         "User",
         foreign_keys=[user_id],
         back_populates="tasks",
     )
+
+    # 担当者との関連付け
     assignee = relationship(
         "User",
         foreign_keys=[assignee_id],
     )
-    team = relationship("Team", back_populates="tasks")
+
+    # チームとの関連付け
+    team = relationship(
+        "Team",
+        back_populates="tasks",
+    )
+
+    # プロジェクトとの関連付け
+    project = relationship(
+        "Project",
+        foreign_keys=[project_id],
+    )
 
 
 # コードファイルテーブル
