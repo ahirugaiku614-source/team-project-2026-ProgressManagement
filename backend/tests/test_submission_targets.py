@@ -189,7 +189,7 @@ class TargetTests(unittest.TestCase):
                                 json=dict(title='Legacy', status='TODO', assignee_id=self.member.id))
         self.assertEqual(response.status_code, 200)
         self.assertNotIn('folder_path', response.json())
-        self.assertNotIn('project_id', response.json())
+        self.assertIsNone(response.json()['project_id'])
         file = self.request('POST', '/api/files', json=dict(name='legacy.py', language='python', content=''))
         self.assertEqual(file.status_code, 200)
         self.assertEqual(self.db.query(models.TaskSubmissionTarget).count(), 0)
@@ -229,7 +229,7 @@ class MigrationTests(unittest.TestCase):
     def test_startup_does_not_create_new_table_or_change_task_columns(self):
         schema = inspect(self.engine)
         self.assertFalse(schema.has_table('task_submission_targets'))
-        self.assertNotIn('project_id', {c['name'] for c in schema.get_columns('tasks')})
+        self.assertNotIn('folder_path', {c['name'] for c in schema.get_columns('tasks')})
         database.create_startup_tables(self.engine)
         self.assertFalse(inspect(self.engine).has_table('task_submission_targets'))
 

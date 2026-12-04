@@ -1,7 +1,7 @@
 
 from pydantic import BaseModel, EmailStr, Field, field_validator, model_validator
 from typing import Literal, Optional
-from datetime import datetime
+from datetime import datetime, date
 from uuid import UUID
 from pydantic import ConfigDict
 
@@ -227,23 +227,49 @@ class TeamMemberResponse(BaseModel):
         from_attributes = True
 
 
-# チームタスク作成時の入力データ
+# チームタスク作成・更新時の入力データ
 class TeamTaskCreate(BaseModel):
     title: str
     description: Optional[str] = None
     status: str = "TODO"
     assignee_id: Optional[int] = None
+    project_id: Optional[int] = Field(default=None, gt=0)
+    start_date: Optional[date] = None
+    due_date: Optional[date] = None
+
+    @field_validator("title")
+    @classmethod
+    def validate_title(cls, value):
+        value = value.strip()
+        if not value:
+            raise ValueError("タスク名を入力してください。")
+        return value
+
+    @model_validator(mode="after")
+    def validate_schedule_dates(self):
+        if (
+            self.start_date is not None
+            and self.due_date is not None
+            and self.start_date > self.due_date
+        ):
+            raise ValueError("終了予定日は開始日以降に設定してください。")
+        return self
 
 
 # チームタスクの返却データ
 class TeamTaskResponse(BaseModel):
+    model_config = ConfigDict(from_attributes=True)
+
     id: int
     title: str
     description: Optional[str] = None
     status: str
     user_id: int
     team_id: int
+    project_id: Optional[int] = None
     assignee_id: Optional[int] = None
+    start_date: Optional[date] = None
+    due_date: Optional[date] = None
     created_at: datetime
     updated_at: datetime
 

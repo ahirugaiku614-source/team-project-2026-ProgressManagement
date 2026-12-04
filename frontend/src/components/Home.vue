@@ -6,7 +6,7 @@
 
       <div class="top-buttons">
         <button class="date-button">
-          本日：○月○日○曜日
+          本日：{{ todayLabel }}
         </button>
         <button class="other-button">
           その他
@@ -14,11 +14,19 @@
       </div>
 
       <!-- 期限が最も近いもの -->
-      <button class="deadline-button">
+      <button class="deadline-button" @click="goToSchedule">
         <span class="card-title">期限が最も近いもの</span>
-        <span>○月○日期限</span>
-        <span>プロジェクト：○○</span>
-        <span>画面表示エラーの解決</span>
+        <span v-if="taskLoading">取得中...</span>
+        <span v-else-if="taskError">取得できませんでした</span>
+        <template v-else-if="nearestTask">
+          <span>{{ nearestTask.due_date }} 期限</span>
+          <span>プロジェクト：{{ nearestTask.projectName }}</span>
+          <strong>{{ nearestTask.title }}</strong>
+          <span :class="{ overdue: remainingDays(nearestTask.due_date) < 0 }">
+            {{ deadlineLabel(nearestTask.due_date) }}
+          </span>
+        </template>
+        <span v-else>期限付きの未完了タスクはありません</span>
       </button>
 
       <!-- 期限が近いプロジェクト -->
@@ -182,6 +190,38 @@
         </section>
 
 
+        <!-- API連携：自分の担当作業 -->
+        <section class="my-task-panel">
+          <div class="my-task-header">
+            <h3>自分の担当作業</h3>
+            <button @click="loadMyTasks" :disabled="taskLoading">↻ 最新情報を取得</button>
+          </div>
+          <p v-if="taskLoading">担当作業を取得しています...</p>
+          <p v-else-if="taskError" class="overdue">{{ taskError }}</p>
+          <template v-else>
+            <div class="my-task-summary">
+              <div>担当タスク<strong>{{ myTasks.length }}</strong></div>
+              <div>作業中<strong>{{ myTasks.filter(t => t.status === 'IN_PROGRESS').length }}</strong></div>
+              <div>完了<strong>{{ myTasks.filter(t => t.status === 'DONE').length }}</strong></div>
+            </div>
+            <p>個人の進捗率：{{ myProgress }}%</p>
+            <div class="my-progress-track"><div :style="{ width: myProgress + '%' }"></div></div>
+            <p v-if="!myTasks.length">担当タスクはありません。</p>
+            <div v-for="task in myTasks" :key="`${task.teamId}-${task.id}`" class="my-task-row">
+              <div>
+                <strong>{{ task.title }}</strong>
+                <small>{{ task.teamName }} / {{ task.projectName }}</small>
+                <small :class="{ overdue: task.status !== 'DONE' && task.due_date && remainingDays(task.due_date) < 0 }">
+                  {{ task.due_date ? '期限：' + task.due_date : '期限未設定' }}
+                  {{ task.status !== 'DONE' && task.due_date ? deadlineLabel(task.due_date) : '' }}
+                </small>
+              </div>
+              <span :style="{ color: STATUS_COLORS[task.status] || '#64748b' }">{{ STATUS_LABELS[task.status] || task.status }}</span>
+            </div>
+          </template>
+          <button class="my-schedule-button" @click="goToSchedule">スケジュールを確認する ›</button>
+        </section>
+
         <!-- クイックアクセス -->
         <section class="quick-access">
 
@@ -239,7 +279,8 @@
 
 
 <script setup>
-import { ref } from "vue";
+import { ref, computed, onMounted } from "vue";
+import { getCurrentUser, getTeams, getProjects, getTasks, filterMyTasks, calculateProgress, STATUS_LABELS, STATUS_COLORS } from "../services/taskApi";
 import { useRouter } from "vue-router";
 import { signOut } from "firebase/auth";
 
@@ -247,6 +288,54 @@ import { auth } from "../firebase";
 import CommunicationPanel from "./CommunicationPanel.vue";
 
 const router = useRouter();
+
+const myTasks = ref([]);
+const taskLoading = ref(false);
+const taskError = ref("");
+const todayLabel = computed(() => new Intl.DateTimeFormat("ja-JP", {
+  month: "long", day: "numeric", weekday: "long"
+}).format(new Date()));
+const myProgress = computed(() => calculateProgress(myTasks.value));
+const nearestTask = computed(() => myTasks.value
+  .filter(t => t.status !== "DONE" && t.due_date)
+  .sort((a, b) => a.due_date.localeCompare(b.due_date))[0] || null);
+
+function remainingDays(value) {
+  const now = new Date();
+  const [y, m, d] = value.split("-").map(Number);
+  return Math.round((Date.UTC(y, m - 1, d) - Date.UTC(now.getFullYear(), now.getMonth(), now.getDate())) / 86400000);
+}
+function deadlineLabel(value) {
+  const days = remainingDays(value);
+  return days < 0 ? `${-days}日超過` : days === 0 ? "本日期限" : `残り${days}日`;
+}
+async function loadMyTasks() {
+  if (taskLoading.value) return;
+  taskLoading.value = true;
+  taskError.value = "";
+  try {
+    const user = await getCurrentUser();
+    const teams = await getTeams();
+    const groups = await Promise.all(teams.map(async team => {
+      const [projects, tasks] = await Promise.all([getProjects(team.id), getTasks(team.id)]);
+      return filterMyTasks(tasks, user.id).map(task => ({
+        ...task,
+        teamId: team.id,
+        teamName: team.name,
+        projectName: projects.find(p => String(p.id) === String(task.project_id))?.name || "プロジェクト未設定"
+      }));
+    }));
+    myTasks.value = groups.flat().sort((a, b) =>
+      Number(a.status === "DONE") - Number(b.status === "DONE") ||
+      (a.due_date || "9999-12-31").localeCompare(b.due_date || "9999-12-31"));
+  } catch (error) {
+    myTasks.value = [];
+    taskError.value = error.message || "担当作業の取得に失敗しました。";
+  } finally {
+    taskLoading.value = false;
+  }
+}
+onMounted(loadMyTasks);
 
 
 // =========================
@@ -1165,5 +1254,22 @@ button:hover {
     font-size: 16px;
   }
 }
+
+/* 自分の担当作業 */
+.my-task-panel { margin-top: 20px; padding: 20px; background: white; border: 1px solid #e2e8f0; border-radius: 12px; color: #334155; text-align: left; }
+.my-task-header { display: flex; align-items: center; justify-content: space-between; gap: 10px; flex-wrap: wrap; }
+.my-task-header h3 { margin: 0; font-size: 16px; }
+.my-task-header button { background: white; border: 1px solid #cbd5e1; border-radius: 6px; padding: 8px; color: #475569; }
+.my-task-summary { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 8px; margin-top: 16px; }
+.my-task-summary div { background: #eff6ff; border-radius: 8px; padding: 10px; font-size: 12px; }
+.my-task-summary strong { display: block; font-size: 24px; color: #2563eb; }
+.my-progress-track { height: 9px; background: #e2e8f0; border-radius: 9px; overflow: hidden; margin-bottom: 14px; }
+.my-progress-track div { height: 100%; background: #16a34a; }
+.my-task-row { display: flex; align-items: center; justify-content: space-between; gap: 10px; padding: 12px 0; border-bottom: 1px solid #e2e8f0; font-size: 13px; }
+.my-task-row div { min-width: 0; overflow-wrap: anywhere; }
+.my-task-row small { display: block; color: #64748b; margin-top: 4px; }
+.my-task-row span { flex-shrink: 0; font-weight: bold; }
+.overdue, .my-task-row small.overdue { color: #dc2626; font-weight: bold; }
+.my-schedule-button { width: 100%; margin-top: 14px; padding: 10px; background: #2563eb; color: white; border: 0; border-radius: 7px; }
 
 </style>
