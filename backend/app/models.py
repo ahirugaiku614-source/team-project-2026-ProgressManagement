@@ -6,6 +6,7 @@ from sqlalchemy import (
     Text,
     ForeignKey,
     DateTime,
+    Date,
     Enum,
     UniqueConstraint,
     CheckConstraint,
@@ -264,6 +265,14 @@ class TeamMember(Base):
 class Task(Base):
     __tablename__ = "tasks"
 
+    __table_args__ = (
+        CheckConstraint(
+            "start_date IS NULL OR due_date IS NULL "
+            "OR start_date <= due_date",
+            name="ck_tasks_schedule_dates",
+        ),
+    )
+
     id = Column(Integer, primary_key=True, index=True)
     title = Column(String, nullable=False)
     description = Column(Text, nullable=True)
@@ -280,17 +289,25 @@ class Task(Base):
         nullable=False,
     )
 
-    # チームと担当者（任意）
+    # チームと担当者・所属プロジェクト・作業期間（任意）
     team_id = Column(
         Integer,
         ForeignKey("teams.id"),
         nullable=True,
+    )
+    project_id = Column(
+        Integer,
+        ForeignKey("projects.id"),
+        nullable=True,
+        index=True,
     )
     assignee_id = Column(
         Integer,
         ForeignKey("users.id"),
         nullable=True,
     )
+    start_date = Column(Date, nullable=True)
+    due_date = Column(Date, nullable=True)
 
     created_at = Column(DateTime, default=datetime.utcnow)
     updated_at = Column(
@@ -309,6 +326,7 @@ class Task(Base):
         foreign_keys=[assignee_id],
     )
     team = relationship("Team", back_populates="tasks")
+    project = relationship("Project")
 
 
 # コードファイルテーブル

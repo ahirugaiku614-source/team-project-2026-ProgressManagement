@@ -38,7 +38,7 @@ def _project_task(db, team_id, project_id, task_id, *, lock=False):
     # 対応登録の重複/包含パス検査をProject単位で直列化する（本番PostgreSQL）。
     project = (query.with_for_update() if lock else query).first()
     task = db.query(models.Task).filter_by(id=task_id, team_id=team_id).populate_existing().first()
-    if project is None or task is None:
+    if project is None or task is None or (task.project_id is not None and task.project_id != project_id):
         raise TargetInvalid("Task/project/team does not match")
     return project, task
 
