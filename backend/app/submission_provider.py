@@ -9,6 +9,19 @@ class ProviderUnavailable(RuntimeError):
     pass
 
 
+class ProvisionerTimeout(ProviderUnavailable):
+    """プロビジョナーへの署名済み要求送信後に応答待ちタイムアウトとなった状態。"""
+    pass
+
+
+class EditorAuthenticationDenied(ProviderUnavailable):
+    """編集セッションまたは合成ログインの期限切れ・失効が確認された拒否。"""
+
+
+class EditorAuthorizationDenied(ProviderUnavailable):
+    """作業基準の失効や担当・メンバー権限の不適合による拒否。"""
+
+
 class EvidenceMismatch(ProviderUnavailable):
     """保存済み証拠の欠落・矛盾を実際に確認した場合だけ使用する。
 

@@ -1,6 +1,6 @@
 <script setup>
 import { computed, onMounted, onBeforeUnmount, ref } from 'vue'
-import { permissions, reviewLabel, serverTime } from '../code-sharing/workflow.mjs'
+import { permissions, provisioningStatusLabel, reviewLabel, serverTime } from '../code-sharing/workflow.mjs'
 const props = defineProps({ state: { type: Object, required: true }, model: { type: Object, required: true } })
 defineEmits(['choose'])
 const s = computed(() => props.state), permission = computed(() => permissions(s.value))
@@ -13,8 +13,9 @@ const filtered = computed(() => s.value.reviews.filter(r => s.value.filter === '
 const task = computed(() => s.value.tasks.find(t => t.id === s.value.taskId))
 const date = value => Number.isFinite(serverTime(value)) ? new Date(serverTime(value)).toLocaleString('ja-JP') : '未取得'
 const basisLabel = computed(() => ({ ACTIVE: '作業中', REVOKED: '作業基準の失効', ENDED: '作業終了', SUPERSEDED: '作業基準を更新済み' }[s.value.basis?.state] || '作業準備前'))
+const provisioningLabel = computed(() => provisioningStatusLabel(s.value))
 const changeLabel = value => ({ A: '追加', ADDED: '追加', M: '修正', MODIFIED: '修正', D: '削除', DELETED: '削除' }[value] || '未取得')
-const operationLabel = computed(() => ({ START: '作業準備中', COLLECTION: '収集中', PREVIEW: '変更内容を確認中',
+const operationLabel = computed(() => ({ START: '作業準備中', ENVIRONMENT: '作業環境準備中', PROVISION: '作業環境再配備中', SESSION: '編集セッション確認中', EDITOR_ACCESS: 'code-server接続準備中', COLLECTION: '収集中', PREVIEW: '変更内容を確認中',
   SUBMIT: 'レビュー依頼作成中', DELETE: '削除意図を登録中', approve: '承認を登録中',
   'request-changes': '修正依頼を登録中', integrate: 'チームへの反映を確認中' }[s.value.operation] || '応答待ち'))
 const taskProgress = computed(() => ({ TODO: '未着手', IN_PROGRESS: '作業中', DONE: '完了' }[task.value?.status] || '未取得'))
@@ -43,8 +44,8 @@ const conversionLabel = computed(() => ({ READY: 'レビュー依頼作成済み
         <h2 id="own-title">自分の作業</h2>
         <template v-if="task">
           <h3>{{ task.title }}</h3><p>タスク進捗：{{ taskProgress }} <span class="badge">{{ basisLabel }}</span></p>
-          <dl><dt>作業開始日時</dt><dd>{{ date(s.basis?.started_at) }}</dd><dt>作業開始時のバージョン</dt><dd>{{ s.basis?.base_version ? s.basis.base_version.slice(0,12) : '未取得（管理側で固定）' }}</dd><dt>作業環境</dt><dd>{{ s.environment?.state === 'CONFIGURED' ? '管理側の接続設定あり（実機検証は別途必要）' : '準備中・接続できません' }}</dd><dt>保存状態</dt><dd>{{ s.sessionConnected ? '編集セッション認証済み（未保存の変更は含めません）' : '保存状態を確認できない' }}</dd></dl>
-          <div class="buttons"><button :disabled="s.busy || s.basis?.state === 'ACTIVE'" @click="model.prepareEnvironment(false)">作業環境を準備</button><button class="secondary" :disabled="s.busy" @click="model.refreshEnvironment">接続条件を確認</button><button class="secondary" :disabled="s.busy" @click="model.checkEnvironment">準備結果を確認</button><button class="secondary" :disabled="s.busy || !model.active()" @click="model.connectSession">編集セッションを確認</button><button class="secondary" :disabled="s.busy || !model.active() || !s.sessionConnected" @click="model.prepareEnvironment(true)">最新版を取得（新しい環境）</button></div>
+          <dl><dt>作業開始日時</dt><dd>{{ date(s.basis?.started_at) }}</dd><dt>作業開始時のバージョン</dt><dd>{{ s.basis?.base_version ? s.basis.base_version.slice(0,12) : '未取得（管理側で固定）' }}</dd><dt>作業環境</dt><dd>{{ s.environment?.state === 'CONFIGURED' ? '管理側の接続設定あり' : '未設定' }} <span class="badge">{{ provisioningLabel }}</span></dd><dt>保存状態</dt><dd>{{ s.sessionConnected ? '編集セッション認証済み（未保存の変更は含めません）' : '保存状態を確認できない' }}</dd></dl>
+          <div class="buttons"><button :disabled="s.busy || s.basis?.state === 'ACTIVE'" @click="model.prepareEnvironment(false)">作業環境を準備</button><button v-if="s.environment?.provisioning_enabled && model.active() && s.environment?.provisioning_state !== 'READY'" class="secondary" :disabled="s.busy" @click="model.reprovisionEnvironment">作業環境を再確認・再配備</button><button class="secondary" :disabled="s.busy" @click="model.refreshEnvironment">接続条件を確認</button><button class="secondary" :disabled="s.busy" @click="model.checkEnvironment">準備結果を確認</button><button class="secondary" :disabled="s.busy || !model.active()" @click="model.connectSession">編集セッションを確認</button><button class="secondary" :disabled="s.busy || !model.active() || !s.sessionConnected" @click="model.prepareEnvironment(true)">最新版を取得（新しい環境）</button></div>
           <button v-if="s.environmentRetry" class="secondary" :disabled="s.busy || (s.environmentRetry.previous_basis_id && (!model.active() || !s.sessionConnected))" @click="model.retryEnvironment">同じIDで準備を再実行</button>
           <div class="buttons"><button class="secondary" :disabled="s.busy" @click="model.refreshWork">作業環境・基準を確認</button></div>
           <button :disabled="s.busy || !s.sessionConnected" @click="model.openEditor">code-serverの接続を準備</button><a v-if="s.editorUrl" :href="s.editorUrl" target="_blank" rel="noopener noreferrer">code-serverを開く</a>

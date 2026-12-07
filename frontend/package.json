@@ -9,7 +9,7 @@
     "build:demo": "vite build --config vite.demo.config.mjs",
     "build:native": "vite build --config vite.native.config.mjs",
     "preview": "vite preview",
-    "test": "node --test tests/*.test.mjs"
+    "test": "node --experimental-vm-modules --test tests/*.test.mjs"
   },
   "dependencies": {
     "@guolao/vue-monaco-editor": "^1.6.0",

@@ -212,5 +212,18 @@ class EditorCookieProxyTests(unittest.TestCase):
         self.assertNotIn('location /static/',template)
         self.assertNotIn('location /_static/',template)
 
+    def test_nginx_strips_internal_headers_and_does_not_rewrite_all_503_to_401(self):
+        for name in ('nginx.conf.template', 'nginx.prepare.conf.template'):
+            template = (ROOT / name).read_text(encoding='utf-8')
+            api_block = template.split('location /api/ {', 1)[1].split('\n    }', 1)[0]
+            self.assertIn('proxy_set_header X-Editor-Lease-Probe "";', api_block)
+            self.assertIn('proxy_set_header X-Editor-Auth-Request "";', api_block)
+        connected = (ROOT / 'nginx.conf.template').read_text(encoding='utf-8')
+        self.assertNotIn('error_page 503 =401', connected)
+        for label in ('a', 'b'):
+            auth_block = connected.split(f'location = /_editor_{label}_auth {{', 1)[1].split('\n    }', 1)[0]
+            self.assertIn('proxy_set_header X-Editor-Lease-Probe "";', auth_block)
+            self.assertIn('proxy_set_header X-Editor-Auth-Request "1";', auth_block)
+
 
 if __name__=='__main__':unittest.main()

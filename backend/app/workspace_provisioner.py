@@ -1,0 +1,363 @@
+"""Phase 2: サーバー主導の自動作業環境プロビジョナーとレジストリ管理。
+
+クライアント入力（ホスト名・URL・コンテナ名・パス・UID）は一切受け付けず、
+サーバー管理下のDBとランタイムドライバーのみを用いて冪等・安全に配備する。
+"""
+from dataclasses import dataclass
+from datetime import datetime
+from uuid import UUID
+
+from sqlalchemy.exc import IntegrityError
+
+from app import models
+from app.provisioner_rpc import (
+    ProvisionedRuntime,
+    validate_container_name,
+    validate_internal_socket_path,
+    validate_internal_upstream,
+)
+from app.submission_provider import ProviderUnavailable, ProvisionerTimeout
+from app.task_review import TaskReviewError
+
+_ACTIVE_PROVISION_STATES = ('PROVISIONING', 'READY')
+
+
+def _canonical_uuid(value):
+    if not isinstance(value, str) or str(UUID(value)) != value:
+        raise ProviderUnavailable('Invalid workspace identifier')
+    return value
+
+
+@dataclass(frozen=True)
+class ProvisioningPolicy:
+    max_per_member: int = 3
+    max_total: int = 20
+    editor_cpus: float = 2.0
+    editor_memory_mb: int = 1536
+    editor_pids_limit: int = 128
+    collector_cpus: float = 1.0
+    collector_memory_mb: int = 192
+    collector_pids_limit: int = 32
+
+    def __post_init__(self):
+        if not (1 <= self.max_per_member <= 16) or not (self.max_per_member <= self.max_total <= 128):
+            raise ValueError('Invalid provisioning capacity policy')
+        if not (0.25 <= self.editor_cpus <= 8.0) or not (256 <= self.editor_memory_mb <= 8192):
+            raise ValueError('Invalid editor resource policy')
+        if not (0.25 <= self.collector_cpus <= 4.0) or not (64 <= self.collector_memory_mb <= 2048):
+            raise ValueError('Invalid collector resource policy')
+
+
+@dataclass(frozen=True)
+class ProvisioningSpec:
+    workspace_id: str
+    basis_id: str
+    member_id: int
+    team_id: int
+    project_id: int
+    task_id: int
+    source_generation: int
+    editor_route_path: str
+    editor_cpus: float
+    editor_memory_mb: int
+    editor_pids_limit: int
+    collector_cpus: float
+    collector_memory_mb: int
+    collector_pids_limit: int
+    read_only_root: bool = True
+    cap_drop: tuple[str, ...] = ('ALL',)
+    no_new_privileges: bool = True
+    collector_network: str = 'none'
+    collector_read_only: bool = True
+
+
+class DeniedProvisioner:
+    """既定のfail-closedプロビジョナー。明示設定なしでは自動配備を許可しない。"""
+    enabled = False
+
+    def provision(self, db, actor, basis, *, retry=False):
+        raise ProviderUnavailable('Workspace provisioner is not connected')
+
+    def retire(self, db, workspace_id):
+        raise ProviderUnavailable('Workspace provisioner is not connected')
+
+    def reconcile_on_startup(self, db):
+        return {'reconciled': 0, 'failed': 0}
+
+    def status_for_basis(self, db, basis, *, gateway_enabled=False):
+        row = (db.query(models.WorkWorkspaceProvisioning)
+               .filter_by(workspace_id=basis.workspace_id).first()
+               if basis is not None else None)
+        if row is not None and row.state == 'PROVISIONING':
+            self._recover_provisioning(db, row, basis)
+            row = db.get(models.WorkWorkspaceProvisioning, row.workspace_id, populate_existing=True)
+        return _public_status(row, basis, gateway_enabled=gateway_enabled)
+
+
+def _public_status(row, basis, *, gateway_enabled=False):
+    if basis is None:
+        return {
+            'provisioning_state': 'NOT_PROVISIONED',
+            'auto_connect_ready': False,
+            'editor_path': None,
+            'provisioning_reason': None,
+        }
+    if row is None:
+        return {
+            'provisioning_state': 'NOT_PROVISIONED',
+            'auto_connect_ready': False,
+            'editor_path': None,
+            'provisioning_reason': None,
+        }
+    ready = (
+        row.state == 'READY'
+        and basis.state == 'ACTIVE'
+        and bool(gateway_enabled)
+        and row.editor_route_path == f'/code-server/{basis.workspace_id}/'
+    )
+    return {
+        'provisioning_state': row.state,
+        'auto_connect_ready': ready,
+        'editor_path': row.editor_route_path if ready else None,
+        'provisioning_reason': row.failure_code if row.state == 'FAILED' else None,
+    }
+
+
+class WorkspaceProvisioner:
+    """作業環境の冪等な自動配備、リソース上限管理、動的ルーティング同期、復旧を行う。"""
+    enabled = True
+
+    def __init__(self, driver, *, policy=None, socket_gateway=None, gateway_sync=None, clock=None):
+        self.driver = driver
+        self.policy = policy or ProvisioningPolicy()
+        self.socket_gateway = socket_gateway
+        self.gateway_sync = gateway_sync
+        self.clock = clock or datetime.utcnow
+
+    def _build_spec(self, basis):
+        workspace_id = _canonical_uuid(basis.workspace_id)
+        basis_id = _canonical_uuid(basis.id)
+        return ProvisioningSpec(
+            workspace_id=workspace_id,
+            basis_id=basis_id,
+            member_id=basis.member_id,
+            team_id=basis.team_id,
+            project_id=basis.project_id,
+            task_id=basis.task_id,
+            source_generation=basis.source_generation,
+            editor_route_path=f'/code-server/{workspace_id}/',
+            editor_cpus=self.policy.editor_cpus,
+            editor_memory_mb=self.policy.editor_memory_mb,
+            editor_pids_limit=self.policy.editor_pids_limit,
+            collector_cpus=self.policy.collector_cpus,
+            collector_memory_mb=self.policy.collector_memory_mb,
+            collector_pids_limit=self.policy.collector_pids_limit,
+        )
+
+    def _finalize_ready(self, db, row, basis, spec, runtime):
+        if not isinstance(runtime, ProvisionedRuntime):
+            raise ProviderUnavailable('Invalid provisioner runtime receipt')
+        editor_upstream = validate_internal_upstream(runtime.editor_upstream, allowed_schemes=('ws', 'http'))
+        collector_endpoint = validate_internal_socket_path(runtime.collector_endpoint)
+        container_name = validate_container_name(runtime.container_name)
+        ws_upstream = ('ws://' + editor_upstream.split('://', 1)[1]
+                       if editor_upstream.startswith('http://') else editor_upstream)
+        done_at = self.clock()
+        row.state = 'READY'
+        row.editor_route_path = spec.editor_route_path
+        row.editor_upstream = ws_upstream
+        row.collector_endpoint = collector_endpoint
+        row.container_name = container_name
+        row.failure_code = None
+        row.ready_at = done_at
+        row.updated_at = done_at
+        db.commit()
+        self._sync_routes(db, row.workspace_id, ws_upstream)
+
+    def _recover_provisioning(self, db, row, basis):
+        if basis is None or basis.state != 'ACTIVE' or row.basis_id != basis.id:
+            return
+        if (self.clock() - row.updated_at).total_seconds() > 120:
+            row.state = 'FAILED'
+            row.failure_code = 'PROVISIONING_TIMEOUT'
+            row.updated_at = self.clock()
+            db.commit()
+            return
+        verify_fn = getattr(self.driver, 'verify_alive', None)
+        if verify_fn is None:
+            return
+        try:
+            if verify_fn(row):
+                spec = self._build_spec(basis)
+                runtime = self.driver.provision(spec)
+                row = db.get(models.WorkWorkspaceProvisioning, spec.workspace_id, populate_existing=True)
+                if row is not None and row.state == 'PROVISIONING':
+                    self._finalize_ready(db, row, basis, spec, runtime)
+        except Exception:
+            db.rollback()
+    def _sync_routes(self, db, workspace_id, editor_upstream):
+        if self.socket_gateway is not None:
+            self.socket_gateway.register_target(workspace_id, editor_upstream)
+        if self.gateway_sync is not None:
+            active_rows = (
+                db.query(models.WorkWorkspaceProvisioning)
+                .filter(models.WorkWorkspaceProvisioning.state == 'READY')
+                .all()
+            )
+            self.gateway_sync(active_rows)
+
+    def _check_capacity(self, db, member_id, *, excluding_workspace=None):
+        q_total = db.query(models.WorkWorkspaceProvisioning).filter(
+            models.WorkWorkspaceProvisioning.state.in_(_ACTIVE_PROVISION_STATES))
+        q_member = q_total.filter(models.WorkWorkspaceProvisioning.member_id == member_id)
+        if excluding_workspace is not None:
+            q_total = q_total.filter(models.WorkWorkspaceProvisioning.workspace_id != excluding_workspace)
+            q_member = q_member.filter(models.WorkWorkspaceProvisioning.workspace_id != excluding_workspace)
+        if q_member.count() >= self.policy.max_per_member or q_total.count() >= self.policy.max_total:
+            raise TaskReviewError('PROVISIONING_CAPACITY_EXCEEDED')
+
+    def provision(self, db, actor, basis, *, retry=False):
+        if basis is None or basis.member_id != actor.id or basis.state != 'ACTIVE':
+            raise TaskReviewError('WORK_BASIS_INACTIVE')
+        spec = self._build_spec(basis)
+        now = self.clock()
+        row = db.get(models.WorkWorkspaceProvisioning, spec.workspace_id, populate_existing=True)
+        if row is not None:
+            if row.basis_id != spec.basis_id or row.member_id != actor.id:
+                raise ProviderUnavailable('Provisioning ownership mismatch')
+            if row.state == 'READY':
+                if row.editor_upstream:
+                    self._sync_routes(db, row.workspace_id, row.editor_upstream)
+                return _public_status(row, basis, gateway_enabled=True)
+            if row.state == 'PROVISIONING':
+                return _public_status(row, basis, gateway_enabled=True)
+            if row.state == 'RETIRED':
+                raise TaskReviewError('PROVISIONING_RETIRED')
+            if row.state == 'FAILED' and not retry:
+                return _public_status(row, basis, gateway_enabled=True)
+            self._check_capacity(db, actor.id, excluding_workspace=spec.workspace_id)
+            row.state = 'PROVISIONING'
+            row.failure_code = None
+            row.updated_at = now
+            db.commit()
+        else:
+            self._check_capacity(db, actor.id)
+            row = models.WorkWorkspaceProvisioning(
+                workspace_id=spec.workspace_id,
+                basis_id=spec.basis_id,
+                member_id=actor.id,
+                team_id=basis.team_id,
+                project_id=basis.project_id,
+                task_id=basis.task_id,
+                source_generation=basis.source_generation,
+                state='PROVISIONING',
+                editor_route_path=None,
+                failure_code=None,
+                created_at=now,
+                updated_at=now,
+            )
+            db.add(row)
+            try:
+                db.commit()
+            except IntegrityError:
+                db.rollback()
+                existing = db.get(models.WorkWorkspaceProvisioning, spec.workspace_id, populate_existing=True)
+                if existing is not None and existing.basis_id == spec.basis_id:
+                    return _public_status(existing, basis, gateway_enabled=True)
+                raise TaskReviewError('PROVISIONING_CONFLICT') from None
+
+        try:
+            runtime = self.driver.provision(spec)
+            row = db.get(models.WorkWorkspaceProvisioning, spec.workspace_id, populate_existing=True)
+            self._finalize_ready(db, row, basis, spec, runtime)
+            return _public_status(row, basis, gateway_enabled=True)
+        except Exception as exc:
+            db.rollback()
+            row = db.get(models.WorkWorkspaceProvisioning, spec.workspace_id, populate_existing=True)
+            if row is not None and row.state == 'PROVISIONING':
+                if isinstance(exc, ProvisionerTimeout):
+                    return _public_status(row, basis, gateway_enabled=True)
+                row.state = 'FAILED'
+                row.failure_code = exc.code if isinstance(exc, TaskReviewError) else 'PROVISIONING_UNAVAILABLE'
+                row.updated_at = self.clock()
+                db.commit()
+            return _public_status(row, basis, gateway_enabled=True)
+
+    def retire(self, db, workspace_id):
+        """作業環境ランタイムと動的ルートを安全に停止し、DB記録や未提出ファイルは保全する。"""
+        _canonical_uuid(workspace_id)
+        row = db.get(models.WorkWorkspaceProvisioning, workspace_id, populate_existing=True)
+        if row is None:
+            return None
+        if row.state == 'RETIRED':
+            return _public_status(row, None, gateway_enabled=False)
+        retire_fn = getattr(self.driver, 'retire', None)
+        if retire_fn is not None:
+            retire_fn(row)
+        if self.socket_gateway is not None:
+            self.socket_gateway.retire_target(workspace_id)
+        now = self.clock()
+        row.state = 'RETIRED'
+        row.editor_route_path = None
+        row.retired_at = now
+        row.updated_at = now
+        db.commit()
+        if self.gateway_sync is not None:
+            active_rows = (
+                db.query(models.WorkWorkspaceProvisioning)
+                .filter(models.WorkWorkspaceProvisioning.state == 'READY')
+                .all()
+            )
+            self.gateway_sync(active_rows)
+        return {'provisioning_state': 'RETIRED', 'auto_connect_ready': False, 'editor_path': None, 'provisioning_reason': None}
+
+    def reconcile_on_startup(self, db):
+        """再起動時に途中のPROVISIONINGを安全にFAILED化し、READY環境の動的ルートを再同期する。"""
+        now = self.clock()
+        interrupted = (
+            db.query(models.WorkWorkspaceProvisioning)
+            .filter(models.WorkWorkspaceProvisioning.state == 'PROVISIONING')
+            .all()
+        )
+        failed_count = 0
+        for row in interrupted:
+            row.state = 'FAILED'
+            row.failure_code = 'PROVISIONING_INTERRUPTED'
+            row.updated_at = now
+            failed_count += 1
+        ready_rows = (
+            db.query(models.WorkWorkspaceProvisioning)
+            .filter(models.WorkWorkspaceProvisioning.state == 'READY')
+            .all()
+        )
+        reconciled_count = 0
+        verify_fn = getattr(self.driver, 'verify_alive', None)
+        alive_rows = []
+        for row in ready_rows:
+            basis = db.get(models.WorkBasis, row.basis_id)
+            if basis is None or basis.state != 'ACTIVE':
+                continue
+            alive = True if verify_fn is None else bool(verify_fn(row))
+            if alive and row.editor_upstream:
+                if self.socket_gateway is not None:
+                    self.socket_gateway.register_target(row.workspace_id, row.editor_upstream)
+                alive_rows.append(row)
+                reconciled_count += 1
+            else:
+                row.state = 'FAILED'
+                row.failure_code = 'PROVISIONING_UNAVAILABLE'
+                row.updated_at = now
+                failed_count += 1
+        db.commit()
+        if self.gateway_sync is not None:
+            self.gateway_sync(alive_rows)
+        return {'reconciled': reconciled_count, 'failed': failed_count}
+
+    def status_for_basis(self, db, basis, *, gateway_enabled=False):
+        row = (db.query(models.WorkWorkspaceProvisioning)
+               .filter_by(workspace_id=basis.workspace_id).first()
+               if basis is not None else None)
+        if row is not None and row.state == 'PROVISIONING':
+            self._recover_provisioning(db, row, basis)
+            row = db.get(models.WorkWorkspaceProvisioning, row.workspace_id, populate_existing=True)
+        return _public_status(row, basis, gateway_enabled=gateway_enabled)

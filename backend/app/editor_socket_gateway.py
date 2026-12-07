@@ -1,6 +1,7 @@
 """継続中WebSocketの期限・失効を監視する専用gateway。DB資格情報を持たない。"""
 import asyncio
 from concurrent.futures import ThreadPoolExecutor
+import http.client
 import json
 import logging
 import math
@@ -35,14 +36,75 @@ class FixedLeaseCheck:
     """固定FastAPIの読取りgateだけを呼ぶ。URLは利用者の入力から作らない。"""
     def __init__(self,base):
         url=urlsplit(base)
-        if url.scheme!='http' or url.username or url.password or url.path not in ('','/') or url.query or url.fragment:raise ValueError('Invalid manager endpoint')
+        if url.scheme!='http' or url.username or url.password or url.path not in ('','/') or url.query or url.fragment or not url.hostname:raise ValueError('Invalid manager endpoint')
         self.base=base.rstrip('/')
+        self._host=url.hostname
+        self._port=url.port or 80
+        self._host_header=url.netloc
+        self._local=threading.local()
         # proxy環境変数による迂回・リダイレクトを無効にする。
-        self.opener=urllib.request.build_opener(urllib.request.ProxyHandler({}),NoRedirect())
+        self._default_opener=urllib.request.build_opener(urllib.request.ProxyHandler({}),NoRedirect())
+        self.opener=self._default_opener
+
+    def _keepalive_request(self,path,cookie,started):
+        deadline=started+0.7
+        for attempt in range(2):
+            remaining=deadline-time.monotonic()
+            if remaining<=0.02:raise TimeoutError('Authorization check deadline exceeded')
+            conn=getattr(self._local,'conn',None)
+            if conn is None:
+                conn=http.client.HTTPConnection(self._host,self._port,timeout=remaining)
+                self._local.conn=conn
+            else:
+                conn.timeout=remaining
+                if conn.sock is not None:conn.sock.settimeout(remaining)
+            try:
+                conn.request(
+                    'GET',
+                    path,
+                    headers={
+                        'Host': self._host_header,
+                        'Cookie': cookie,
+                        'Connection': 'keep-alive',
+                        'X-Editor-Lease-Probe': '1',
+                    },
+                )
+                resp=conn.getresponse()
+                resp.read()
+                if resp.will_close:
+                    conn.close()
+                    self._local.conn=None
+                return resp.status
+            except (http.client.RemoteDisconnected,BrokenPipeError,ConnectionResetError):
+                conn.close()
+                self._local.conn=None
+                if attempt==1:raise
+            except Exception:
+                conn.close()
+                self._local.conn=None
+                raise
+
+    def close(self):
+        conn=getattr(self._local,'conn',None)
+        if conn is not None:
+            try:conn.close()
+            finally:self._local.conn=None
 
     def __call__(self,workspace,cookie):
         started=time.monotonic()
         try:
+            if self.opener is self._default_opener:
+                status=self._keepalive_request('/api/editor-gateway/'+workspace,cookie,started)
+                elapsed_ms=(time.monotonic()-started)*1000
+                if status==204:
+                    logging.getLogger(__name__).info(
+                        'Authorization endpoint response status=%d elapsed_ms=%.1f',
+                        status,elapsed_ms)
+                    return True
+                logging.getLogger(__name__).warning(
+                    'Authorization endpoint rejected (status=%d, elapsed_ms=%.1f)',
+                    status,elapsed_ms)
+                return False
             request=urllib.request.Request(self.base+'/api/editor-gateway/'+workspace,headers={'Cookie':cookie})
             with self.opener.open(request,timeout=0.7) as response:
                 elapsed_ms=(time.monotonic()-started)*1000
@@ -65,25 +127,59 @@ class FixedLeaseCheck:
 
 
 class SocketGateway:
-    def __init__(self,targets,origin,check,*,enabled=False,connector=None,interval=0.5,upstream_cookie_names=()):
+    @staticmethod
+    def _validate_target_pair(workspace,base):
+        if str(UUID(workspace))!=workspace:raise ValueError('Invalid workspace')
+        endpoint=urlsplit(base)
+        if endpoint.scheme!='ws' or endpoint.username or endpoint.password or endpoint.path not in ('','/') or endpoint.query or endpoint.fragment:raise ValueError('Invalid editor endpoint')
+        return endpoint.geturl().rstrip('/')
+
+    def __init__(self,targets,origin,check,*,enabled=False,connector=None,interval=0.5,upstream_cookie_names=(),target_resolver=None):
         parsed=urlsplit(origin)
         if parsed.scheme!='https' or parsed.username or parsed.password or parsed.path not in ('','/') or parsed.query or parsed.fragment:raise ValueError('TLS origin required')
         if type(interval) not in (int,float) or not 0<interval<=1:raise ValueError('Invalid lease interval')
+        validated={}
         for workspace,base in targets.items():
-            if str(UUID(workspace))!=workspace:raise ValueError('Invalid workspace')
-            endpoint=urlsplit(base)
-            if endpoint.scheme!='ws' or endpoint.username or endpoint.password or endpoint.path not in ('','/') or endpoint.query or endpoint.fragment:raise ValueError('Invalid editor endpoint')
-        if len(set(targets.values()))!=len(targets):raise ValueError('Editor endpoints must be separate')
+            validated[workspace]=self._validate_target_pair(workspace,base)
+        if len(set(validated.values()))!=len(validated):raise ValueError('Editor endpoints must be separate')
         for name in upstream_cookie_names:
             # Cookie名はPython変数名ではない。code-serverのハイフンを含む名前を
             # 許可する一方、区切り・改行・管理capabilityの転送は引き続き拒否する。
             import re
             if (not isinstance(name,str) or not re.fullmatch(r'[A-Za-z0-9_-]{1,128}',name)
                     or name.startswith('work_editor_')):raise ValueError('Invalid upstream cookie policy')
-        self.targets=dict(targets);self.origin=origin.rstrip('/');self.check=check
+        self._targets_lock=threading.Lock()
+        self.targets=validated;self.origin=origin.rstrip('/');self.check=check
         self.upstream_cookie_names=tuple(upstream_cookie_names)
         self.enabled,self.connector,self.interval=enabled,connector,interval
+        self.target_resolver=target_resolver
         self.active_handshakes=0
+
+    def register_target(self,workspace,base):
+        normalized=self._validate_target_pair(workspace,base)
+        with self._targets_lock:
+            for existing_ws,existing_ep in self.targets.items():
+                if existing_ws!=workspace and existing_ep==normalized:
+                    raise ValueError('Editor endpoints must be separate')
+            self.targets[workspace]=normalized
+
+    def retire_target(self,workspace):
+        with self._targets_lock:
+            return self.targets.pop(workspace,None)
+
+    def resolve_target(self,workspace):
+        if not isinstance(workspace,str):return None
+        try:
+            if str(UUID(workspace))!=workspace:return None
+        except ValueError:
+            return None
+        with self._targets_lock:
+            target=self.targets.get(workspace)
+        if target is None and self.target_resolver is not None:
+            resolved=self.target_resolver(workspace)
+            if resolved is not None:
+                target=self._validate_target_pair(workspace,resolved)
+        return target
 
     async def authorization_probe(self,workspace,cookie,*,valid_until=None):
         loop=asyncio.get_running_loop()
@@ -137,13 +233,12 @@ class SocketGateway:
             renewed=await self.authorization_probe(workspace,cookie,valid_until=valid_until)
             if renewed is None:raise GatewayDenied()
             valid_until=renewed[1]
-            next_check+=self.interval
             now=loop.time()
-            if next_check<=now:
-                next_check+=(math.floor((now-next_check)/self.interval)+1)*self.interval
+            next_check=max(now,renewed[0]+self.interval)
 
     async def proxy(self,client,workspace,rest,query=''):
-        if (self.enabled is not True or workspace not in self.targets or client.headers.get('origin')!=self.origin
+        target_base=self.resolve_target(workspace)
+        if (self.enabled is not True or target_base is None or client.headers.get('origin')!=self.origin
                 or any(part in ('.','..') for part in rest.split('/')) or '\\' in rest
                 or any(ord(c)<32 for c in rest+query)):
             await self.close_client(client);return
@@ -154,7 +249,7 @@ class SocketGateway:
         if not re.fullmatch('[A-Za-z0-9_-]{43}',token):await self.close_client(client);return
         cookie=name+'='+token
         if not await self.allowed(workspace,cookie):await self.close_client(client);return
-        endpoint=self.targets[workspace].rstrip('/')+'/'+quote(rest,safe='/@:+,;=-._~')+('?' + query if query else '')
+        endpoint=target_base.rstrip('/')+'/'+quote(rest,safe='/@:+,;=-._~')+('?' + query if query else '')
         connector=self.connector
         if connector is None:
             # 既存uvicorn[standard]の依存を使用する。利用不能なら接続を拒否する。

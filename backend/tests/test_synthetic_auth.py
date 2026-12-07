@@ -12,7 +12,7 @@ import unittest
 from unittest.mock import patch
 from uuid import uuid4
 
-from app.synthetic_auth import SyntheticAuth, SyntheticAuthDenied, password_record
+from app.synthetic_auth import SyntheticAuth, SyntheticAuthDenied, SyntheticAuthUnavailable, password_record
 
 
 def guard(path):
@@ -165,6 +165,13 @@ class AuthenticationTests(unittest.TestCase):
     def test_corruption_refused(self):
         self.path.write_bytes(b'not a database')
         with self.assertRaises(Exception):self.login()
+
+    def test_read_only_corruption_fails_closed(self):
+        token=self.login();editing=str(uuid4());uid=self.accounts['A']['firebase_uid']
+        self.auth.bind(editing,self.auth.digest(token),uid)
+        self.path.write_bytes(b'not a database')
+        with self.assertRaises(SyntheticAuthUnavailable):self.auth.authenticate(token)
+        with self.assertRaises(SyntheticAuthUnavailable):self.auth.verify_binding(editing,uid)
 
     def test_shared_routes_do_not_import_firebase(self):
         # 新しいprocessで確認する。他suiteが読み込んだFirebase moduleの影響を受けない。

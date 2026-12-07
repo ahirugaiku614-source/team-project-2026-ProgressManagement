@@ -1,0 +1,224 @@
+"""Phase 2: Webバックエンドと隔離プロビジョニングワーカー間の狭義HMAC-RPC境界。
+
+バックエンドへDockerソケットを公開せず、許可されたUUID・メンバーID・世代のみを
+署名付きUDS RPCでプロビジョニングワーカーへ伝達する。ホスト名・URL・パスは送らない。
+"""
+from dataclasses import dataclass
+import hashlib
+import hmac
+from pathlib import PurePosixPath
+import re
+import time
+from urllib.parse import urlsplit
+from uuid import UUID, uuid4
+
+from app.submission_provider import ProviderUnavailable
+from app.submission_rpc import RPCKeys, canonical, pack, reject, unpack, uuid_text
+
+_SAFE_HOST_RE = re.compile(r'^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)*$')
+_SAFE_CONTAINER_RE = re.compile(r'^[a-zA-Z0-9][a-zA-Z0-9_.-]{0,127}$')
+
+
+def validate_internal_upstream(url, *, allowed_schemes=('ws', 'http')):
+    """プロビジョナーが登録する内部upstream URLを検証する。外部/不正URLは拒否する。"""
+    if not isinstance(url, str) or len(url) > 256:
+        raise ProviderUnavailable('Invalid upstream endpoint')
+    parsed = urlsplit(url)
+    if (parsed.scheme not in allowed_schemes or parsed.username or parsed.password
+            or not parsed.hostname or not _SAFE_HOST_RE.match(parsed.hostname)
+            or parsed.path not in ('', '/') or parsed.query or parsed.fragment):
+        raise ProviderUnavailable('Invalid upstream endpoint')
+    port = parsed.port
+    if port is not None and not (1 <= port <= 65535):
+        raise ProviderUnavailable('Invalid upstream port')
+    return url.rstrip('/')
+
+
+def validate_internal_socket_path(path):
+    if (not isinstance(path, str) or len(path) > 256 or not path.startswith('/')
+            or '\x00' in path or '..' in PurePosixPath(path).parts
+            or str(PurePosixPath(path)) != path):
+        raise ProviderUnavailable('Invalid collector endpoint')
+    return path
+
+
+def validate_container_name(name):
+    if not isinstance(name, str) or not _SAFE_CONTAINER_RE.match(name):
+        raise ProviderUnavailable('Invalid container name')
+    return name
+
+
+@dataclass(frozen=True)
+class ProvisionedRuntime:
+    editor_upstream: str
+    collector_endpoint: str
+    container_name: str
+
+MAX_FRAME = 64 * 1024
+REQUEST_DOMAIN = b'PROVISIONER_REQUEST_V1\0'
+RESPONSE_DOMAIN = b'PROVISIONER_RESPONSE_V1\0'
+
+
+def _positive_int(value):
+    if type(value) is not int or value <= 0:
+        reject()
+    return value
+
+
+def validate_provision_request(request, now):
+    if not isinstance(request, dict) or set(request) != {
+        'version', 'operation', 'workspace_id', 'basis_id',
+        'member_id', 'team_id', 'project_id', 'task_id',
+        'source_generation', 'issued_at', 'expires_at', 'nonce', 'authorization',
+    }:
+        reject()
+    if request['version'] != 1 or request['operation'] not in ('PROVISION', 'VERIFY', 'RETIRE'):
+        reject()
+    for name in ('workspace_id', 'basis_id', 'nonce'):
+        uuid_text(request[name])
+    for name in ('member_id', 'team_id', 'project_id', 'task_id', 'source_generation'):
+        _positive_int(request[name])
+    if (type(request['issued_at']) is not int or type(request['expires_at']) is not int
+            or not request['issued_at'] <= now < request['expires_at'] <= request['issued_at'] + 20):
+        reject()
+
+
+def authorization_signature(key, request):
+    if not isinstance(key, bytes) or len(key) < 32:
+        reject()
+    body = {k: v for k, v in request.items() if k != 'authorization'}
+    return hmac.new(key, b'PROVISIONER_AUTH_V1\0' + canonical(body), hashlib.sha256).hexdigest()
+
+
+class ProvisionerAuthorizationIssuer:
+    def __init__(self, key):
+        if not isinstance(key, bytes) or len(key) < 32:
+            reject()
+        self.key = key
+
+    def issue(self, request):
+        return authorization_signature(self.key, request)
+
+
+class ProvisionerAuthorizationVerifier:
+    def __init__(self, key):
+        if not isinstance(key, bytes) or len(key) < 32:
+            reject()
+        self.key = key
+
+    def __call__(self, request):
+        sig = request.get('authorization')
+        return isinstance(sig, str) and hmac.compare_digest(sig, authorization_signature(self.key, request))
+
+
+class ProvisionerRPCServer:
+    """UDS経由で署名済みプロビジョニング要求のみを受け付けるワーカー側ディスパッチャ。"""
+
+    def __init__(self, keys, authorize, executor, *, clock=time.time):
+        if not isinstance(keys, RPCKeys) or not isinstance(authorize, ProvisionerAuthorizationVerifier):
+            reject()
+        if authorize.key in (keys.request_key, keys.response_key):
+            reject()
+        self.keys = keys
+        self.authorize = authorize
+        self.executor = executor
+        self.clock = clock
+
+    def handle(self, frame):
+        req = unpack(frame, self.keys.request_key, REQUEST_DOMAIN, MAX_FRAME)
+        validate_provision_request(req, int(self.clock()))
+        if self.authorize(req) is not True:
+            reject()
+        op = req['operation']
+        if op == 'PROVISION':
+            runtime = self.executor.provision(req)
+            if not isinstance(runtime, ProvisionedRuntime):
+                reject()
+            payload = {
+                'workspace_id': req['workspace_id'],
+                'basis_id': req['basis_id'],
+                'editor_upstream': validate_internal_upstream(runtime.editor_upstream, allowed_schemes=('ws', 'http')),
+                'collector_endpoint': validate_internal_socket_path(runtime.collector_endpoint),
+                'container_name': validate_container_name(runtime.container_name),
+            }
+        elif op == 'VERIFY':
+            alive = bool(self.executor.verify_alive(req))
+            payload = {'workspace_id': req['workspace_id'], 'alive': alive}
+        else:
+            self.executor.retire(req)
+            payload = {'workspace_id': req['workspace_id'], 'retired': True}
+        return pack({'nonce': req['nonce'], 'operation': op, **payload},
+                    self.keys.response_key, RESPONSE_DOMAIN, MAX_FRAME)
+
+
+class RemoteProvisionerDriver:
+    """バックエンド側ドライバー。Dockerソケットを持たず署名済みUDS RPCのみ送信する。"""
+
+    def __init__(self, keys, transport, auth_key, *, clock=time.time):
+        if not isinstance(keys, RPCKeys):
+            raise ProviderUnavailable('Provisioner keys required')
+        self.keys = keys
+        self.transport = transport
+        self.issuer = ProvisionerAuthorizationIssuer(auth_key)
+        self.clock = clock
+
+    def _call(self, operation, workspace_id, basis_id, member_id, team_id, project_id, task_id, source_generation):
+        now = int(self.clock())
+        nonce = str(uuid4())
+        req = {
+            'version': 1,
+            'operation': operation,
+            'workspace_id': str(UUID(workspace_id)),
+            'basis_id': str(UUID(basis_id)),
+            'member_id': int(member_id),
+            'team_id': int(team_id),
+            'project_id': int(project_id),
+            'task_id': int(task_id),
+            'source_generation': int(source_generation),
+            'issued_at': now,
+            'expires_at': now + 15,
+            'nonce': nonce,
+            'authorization': '',
+        }
+        req['authorization'] = self.issuer.issue(req)
+        from app.submission_uds import UnixSocketTransport
+        raw_frame = pack(req, self.keys.request_key, REQUEST_DOMAIN, MAX_FRAME)
+        if isinstance(self.transport, UnixSocketTransport):
+            rpc_timeout = min(10, getattr(self.transport, 'max_timeout', 10))
+            raw_reply = self.transport.exchange(
+                raw_frame, timeout=rpc_timeout, max_response=MAX_FRAME + 4,
+                distinguish_timeout=(operation == 'PROVISION'),
+            )
+        else:
+            raw_reply = self.transport.exchange(raw_frame)
+        reply = unpack(
+            raw_reply,
+            self.keys.response_key, RESPONSE_DOMAIN, MAX_FRAME,
+        )
+        if not isinstance(reply, dict) or reply.get('nonce') != nonce or reply.get('operation') != operation:
+            raise ProviderUnavailable('Provisioner response mismatch')
+        return reply
+
+    def provision(self, spec):
+        reply = self._call(
+            'PROVISION', spec.workspace_id, spec.basis_id,
+            spec.member_id, spec.team_id, spec.project_id, spec.task_id, spec.source_generation,
+        )
+        return ProvisionedRuntime(
+            editor_upstream=validate_internal_upstream(reply.get('editor_upstream'), allowed_schemes=('ws', 'http')),
+            collector_endpoint=validate_internal_socket_path(reply.get('collector_endpoint')),
+            container_name=validate_container_name(reply.get('container_name')),
+        )
+
+    def verify_alive(self, row):
+        reply = self._call(
+            'VERIFY', row.workspace_id, row.basis_id,
+            row.member_id, row.team_id, row.project_id, row.task_id, row.source_generation,
+        )
+        return reply.get('alive') is True
+
+    def retire(self, row):
+        self._call(
+            'RETIRE', row.workspace_id, row.basis_id,
+            row.member_id, row.team_id, row.project_id, row.task_id, row.source_generation,
+        )

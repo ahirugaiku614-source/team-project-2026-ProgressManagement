@@ -101,5 +101,11 @@ class SyntheticAPITests(unittest.TestCase):
         response=self.client.get(f"/api/teams/{self.receipt['team_id']}/projects",headers=headers)
         self.assertEqual(response.status_code,403)
 
+    def test_corrupted_auth_ledger_returns_503_not_401(self):
+        headers=self.login()
+        self.auth.path.write_bytes(b'corrupted-ledger')
+        response=self.client.get('/api/me',headers=headers)
+        self.assertEqual(response.status_code,503)
+
 
 if __name__=='__main__':unittest.main()

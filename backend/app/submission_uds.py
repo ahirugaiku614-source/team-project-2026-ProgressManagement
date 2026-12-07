@@ -32,26 +32,33 @@ class UnixSocketTransport:
     Windows単体試験ではsocketを偽物へ差し替える。enabled=Falseの既定値では
     lstatもsocket作成も行わない。本クラスの実接続有効化は別途承認を要する。
     """
-    def __init__(self, endpoint, expected_peer_uid, *, enabled=False, monotonic=time.monotonic, max_request=16384):
+    def __init__(self, endpoint, expected_peer_uid, *, enabled=False, monotonic=time.monotonic, max_request=16384, max_timeout=10):
         if (type(endpoint) is not str or not endpoint.startswith('/') or '\x00' in endpoint
                 or '..' in PurePosixPath(endpoint).parts or str(PurePosixPath(endpoint)) != endpoint
                 or len(endpoint.encode('utf-8')) > 107
                 or type(expected_peer_uid) is not int or expected_peer_uid <= 0
                 or type(enabled) is not bool): reject()
+        if type(max_timeout) not in (int, float) or not 10 <= max_timeout <= 60: reject()
         self.endpoint, self.peer_uid = endpoint, expected_peer_uid
         self.enabled, self.monotonic = enabled, monotonic
         if type(max_request) is not int or not 0<max_request<=15*1024*1024:reject()
         self.max_request=max_request
+        self.max_timeout=max_timeout
 
-    def exchange(self, frame, *, timeout, max_response):
+    def exchange(self, frame, *, timeout, max_response, distinguish_timeout=False):
         if not self.enabled or sys.platform != 'linux': reject()
         if (not isinstance(frame, bytes) or not 4 < len(frame) <= self.max_request+4
-                or type(timeout) not in (int, float) or not 0 < timeout <= 10
+                or type(timeout) not in (int, float) or not 0 < timeout <= self.max_timeout
                 or type(max_response) is not int or not 4 < max_response <= 15 * 1024 * 1024 + 4): reject()
+        from app.submission_provider import ProvisionerTimeout
         deadline = self.monotonic() + timeout
+        sent_request = False
         def remaining(sock):
             seconds = deadline - self.monotonic()
-            if not 0 < seconds <= timeout: reject()
+            if not 0 < seconds <= timeout:
+                if distinguish_timeout and sent_request:
+                    raise ProvisionerTimeout('Provisioner RPC timed out waiting for reply')
+                reject()
             sock.settimeout(seconds)
         def read_exact(sock, size):
             chunks = bytearray()
@@ -70,6 +77,7 @@ class UnixSocketTransport:
                 if uid != self.peer_uid or check_endpoint(self.endpoint, self.peer_uid) != before: reject()
                 remaining(sock); sock.sendall(frame)
                 sock.shutdown(socket.SHUT_WR)
+                sent_request = True
                 header = read_exact(sock, 4); size = int.from_bytes(header, 'big')
                 if not 0 < size <= max_response-4: reject()
                 response = header + read_exact(sock, size)
@@ -78,6 +86,12 @@ class UnixSocketTransport:
                 if sock.recv(1): reject()
                 if check_endpoint(self.endpoint, self.peer_uid) != before: reject()
                 return response
+        except ProvisionerTimeout:
+            raise
+        except TimeoutError:
+            if distinguish_timeout and sent_request:
+                raise ProvisionerTimeout('Provisioner RPC timed out waiting for reply') from None
+            reject()
         except Exception:
             # socket例外には内部パス等が含まれるため、固定分類の拒否に置換する。
             reject()

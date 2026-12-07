@@ -22,6 +22,10 @@ from app.submission_ledger import ClosingConnection,private_storage,private_pare
 class SyntheticAuthDenied(Exception):pass
 
 
+class SyntheticAuthUnavailable(SyntheticAuthDenied):
+    """台帳ファイルの欠落・破損・ロック等で認証状態の確定ができない障害。"""
+
+
 def password_record(password):
     # saltはアカウントごとに生成する。平文passwordはfixture発行時のprivateファイルだけに
     # 保持し、このレコード・台帳・ログへは保存しない。通常Firebase用の鍵とは共用しない。
@@ -61,17 +65,32 @@ CREATE TABLE bindings(editing_id TEXT PRIMARY KEY, digest TEXT NOT NULL REFERENC
 CREATE TABLE attempts(account TEXT PRIMARY KEY, failures INTEGER NOT NULL, blocked_until INTEGER NOT NULL);''')
         return cls(path,accounts,guard=guard,clock=clock)
 
-    def connection(self):
-        # 欠落を新規DBと誤認しないようmode=rwで開く。inodeの置換・破損も拒否し、
+    def connection(self, *, read_only=False):
+        # 欠落を新規DBと誤認しないようmode=rw/roで開く。inodeの置換・破損も拒否し、
         # 認証障害から「匿名でも許可」へfallbackする経路は作らない。
-        if self.guard(self.path)!=self.identity:raise SyntheticAuthDenied()
-        db=sqlite3.connect(self.path.as_uri()+'?mode=rw',uri=True,timeout=1,factory=ClosingConnection)
         try:
-            db.execute('PRAGMA foreign_keys=ON');db.execute('PRAGMA synchronous=FULL')
-            if db.execute('PRAGMA quick_check').fetchall()!=[('ok',)]:raise SyntheticAuthDenied()
+            if self.guard(self.path)!=self.identity:raise SyntheticAuthUnavailable()
+        except SyntheticAuthUnavailable:
+            raise
+        except Exception:
+            raise SyntheticAuthUnavailable() from None
+        mode='ro' if read_only else 'rw'
+        try:
+            db=sqlite3.connect(self.path.as_uri()+'?mode='+mode,uri=True,timeout=1,factory=ClosingConnection)
+        except Exception:
+            raise SyntheticAuthUnavailable() from None
+        try:
+            db.execute('PRAGMA foreign_keys=ON')
+            if not read_only:
+                db.execute('PRAGMA synchronous=FULL')
+                if db.execute('PRAGMA quick_check').fetchall()!=[('ok',)]:raise SyntheticAuthUnavailable()
+            else:
+                # 読取り経路では起動時・書込み時のquick_checkを前提とし、毎回B-tree全走査せず
+                # inode/権限検査(guard) + mode=ro + meta版確認 + sqlite3.Error時fail-closedを維持する。
+                if db.execute('SELECT version FROM meta').fetchall()!=[(1,)]:raise SyntheticAuthUnavailable()
             return db
         except Exception:
-            db.close();raise SyntheticAuthDenied() from None
+            db.close();raise SyntheticAuthUnavailable() from None
 
     @staticmethod
     def digest(token):
@@ -106,13 +125,16 @@ CREATE TABLE attempts(account TEXT PRIMARY KEY, failures INTEGER NOT NULL, block
         return {'token':token,'expires_at':expires,'environment':'SYNTHETIC_ONLY'}
 
     def _lookup(self,db,digest):
-        row=db.execute('SELECT account,issued,expires,revoked FROM sessions WHERE digest=?',(digest,)).fetchone()
+        try:
+            row=db.execute('SELECT account,issued,expires,revoked FROM sessions WHERE digest=?',(digest,)).fetchone()
+        except sqlite3.Error:
+            raise SyntheticAuthUnavailable() from None
         now=int(self.clock())
         if row is None or row[0] not in self.accounts or row[3] or not row[1]<=now<row[2]:raise SyntheticAuthDenied()
         return {**self.accounts[row[0]],'account':row[0],'expires_at':row[2],'session_digest':digest}
 
     def authenticate(self,token):
-        with self.connection() as db:return self._lookup(db,self.digest(token))
+        with self.connection(read_only=True) as db:return self._lookup(db,self.digest(token))
 
     def revoke(self,token):
         with self.connection() as db:
@@ -131,12 +153,19 @@ CREATE TABLE attempts(account TEXT PRIMARY KEY, failures INTEGER NOT NULL, block
 
     def verify_binding(self,editing_id,uid):
         """gateと収集認可が共有する読取り照会。失効済みログインからの接続を拒否する。"""
-        with self.connection() as db:
-            row=db.execute('SELECT digest FROM bindings WHERE editing_id=?',(editing_id,)).fetchone()
-            if row is None:raise SyntheticAuthDenied()
-            current=self._lookup(db,row[0])
-            if current['firebase_uid']!=uid:raise SyntheticAuthDenied()
-            return current['expires_at']
+        with self.connection(read_only=True) as db:
+            try:
+                row=db.execute(
+                    'SELECT s.account,s.issued,s.expires,s.revoked '
+                    'FROM bindings b JOIN sessions s ON s.digest=b.digest '
+                    'WHERE b.editing_id=?',(editing_id,)).fetchone()
+            except sqlite3.Error:
+                raise SyntheticAuthUnavailable() from None
+            now=int(self.clock())
+            if row is None or row[0] not in self.accounts or row[3] or not row[1]<=now<row[2]:
+                raise SyntheticAuthDenied()
+            if self.accounts[row[0]]['firebase_uid']!=uid:raise SyntheticAuthDenied()
+            return row[2]
 
     @contextmanager
     def snapshot_resume(self,old_editing,new_editing,login_digest,uid,started_at,captured_at):

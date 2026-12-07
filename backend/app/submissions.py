@@ -98,6 +98,22 @@ def lock_target(db, actor, team_id, project_id, task_id, *, read_only=False):
     return resolve_submission_target(db, actor, team_id=team_id, project_id=project_id, task_id=task_id)
 
 
+def validate_readonly_target_row(row, team_id, project_id, task_id, actor_id):
+    if not row['actor_exists']:
+        raise TargetForbidden("Authenticated user required")
+    if row['member_user_id'] is None:
+        raise TargetForbidden("Current team membership required")
+    if row['project_id'] is None or row['task_id'] is None:
+        raise TargetInvalid("Task/project/team does not match")
+    if row['target_task_id'] is None:
+        raise TargetConflict("Submission target is not configured")
+    if row['target_project_id'] != project_id:
+        raise TargetInvalid("Task/project binding does not match")
+    if row['target_student_id'] != actor_id or row['task_assignee_id'] != actor_id:
+        raise TargetForbidden("Submission is restricted to the registered assigned student")
+    return SubmissionTarget(team_id, project_id, task_id, actor_id, row['target_folder_path'])
+
+
 def lock_target_readonly(db, actor, team_id, project_id, task_id):
     """認可情報を検査する読取り専用処理のため、共有ロックを順序どおり取得する。"""
     is_postgresql = db.get_bind().dialect.name == 'postgresql'
@@ -114,19 +130,7 @@ def lock_target_readonly(db, actor, team_id, project_id, task_id):
             'project_id': project_id,
             'task_id': task_id,
         }).mappings().one()
-        if not row['actor_exists']:
-            raise TargetForbidden("Authenticated user required")
-        if row['member_user_id'] is None:
-            raise TargetForbidden("Current team membership required")
-        if row['project_id'] is None or row['task_id'] is None:
-            raise TargetInvalid("Task/project/team does not match")
-        if row['target_task_id'] is None:
-            raise TargetConflict("Submission target is not configured")
-        if row['target_project_id'] != project_id:
-            raise TargetInvalid("Task/project binding does not match")
-        if row['target_student_id'] != actor.id or row['task_assignee_id'] != actor.id:
-            raise TargetForbidden("Submission is restricted to the registered assigned student")
-        return SubmissionTarget(team_id, project_id, task_id, actor.id, row['target_folder_path'])
+        return validate_readonly_target_row(row, team_id, project_id, task_id, actor.id)
 
     # Check current user existence in the same round trip as the first locked row.
     project = (db.query(models.Project)

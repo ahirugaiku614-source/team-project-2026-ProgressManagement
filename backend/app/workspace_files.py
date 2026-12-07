@@ -28,16 +28,21 @@ def mount_id(fd):
 
 class MappedWorkspaces:
     """管理側の固定member×Project対応だけを選択する。HTTPから設定を追加しない。"""
-    def __init__(self, adapters):
+    def __init__(self, adapters, *, dynamic_adapter=None):
         from types import MappingProxyType
         for (member, project), adapter in adapters.items():
             if (type(member) is not int or member <= 0 or type(project) is not int or project <= 0
                     or adapter.member_id != member or adapter.project_id != project):
                 raise ProviderUnavailable('Workspace mapping is inconsistent')
         self.adapters = MappingProxyType(dict(adapters))
+        self.dynamic_adapter = dynamic_adapter
 
     def adapter(self, member, project):
         value = self.adapters.get((member, project))
+        if value is None and self.dynamic_adapter is not None:
+            if type(member) is not int or member <= 0 or type(project) is not int or project <= 0:
+                raise ProviderUnavailable('Workspace mapping is inconsistent')
+            value = self.dynamic_adapter(member, project)
         if value is None:raise ProviderUnavailable('Workspace mapping is not configured')
         return value
 
@@ -55,8 +60,8 @@ class MappedWorkspaces:
     def verify_collection(self, basis, row):
         return self.adapter(basis.member_id, basis.project_id).verify_collection(basis, row)
 
-    def unchanged(self, basis):
-        return self.adapter(basis.member_id, basis.project_id).unchanged(basis)
+    def unchanged(self, basis, *, expected_files=None):
+        return self.adapter(basis.member_id, basis.project_id).unchanged(basis, expected_files=expected_files)
 
     def lookup_operation(self,operation,target):
         adapter=self.adapter(target.student_id,target.project_id)
@@ -177,7 +182,7 @@ class LinuxWorkspaces:
         # ファイル初期化の証明をセッション認証の代用にしない。
         return self.collection_verifier is not None and self.collection_verifier(basis, row) is True
 
-    def unchanged(self, basis):
+    def unchanged(self, basis, *, expected_files=None):
         record = self.record(basis.workspace_id)
         if record['proof']['basis_id'] != basis.id or record['proof']['base_commit'] != basis.base_commit:
             return False
@@ -186,7 +191,11 @@ class LinuxWorkspaces:
             try:
                 first = self.scan(work)
                 second = self.scan(work)
-                return first == second == record['files']
+                if first != second:
+                    return False
+                if first == record['files']:
+                    return True
+                return expected_files is not None and first == expected_files
             finally:os.close(work)
 
     def scan(self, root):

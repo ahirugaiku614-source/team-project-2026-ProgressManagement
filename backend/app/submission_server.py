@@ -26,9 +26,10 @@ class UDSServer:
     正常終了でもsocketは残す。異常終了後の削除は管理者が同一性を確認して別途承認する。
     """
     def __init__(self, endpoint, handler, allowed_uid, allowed_gid, *, enabled=False,
-                 timeout=5.0, monotonic=time.monotonic, max_request=MAX_REQUEST):
+                 timeout=5.0, monotonic=time.monotonic, max_request=MAX_REQUEST, max_timeout=10):
         if type(allowed_uid) is not int or type(allowed_gid) is not int or min(allowed_uid,allowed_gid)<=0: reject()
-        if type(timeout) not in (int,float) or not 0<timeout<=10: reject()
+        if type(max_timeout) not in (int,float) or not 10<=max_timeout<=60: reject()
+        if type(timeout) not in (int,float) or not 0<timeout<=max_timeout: reject()
         self.endpoint=endpoint; self.handler=handler; self.uid=allowed_uid; self.gid=allowed_gid
         self.enabled=enabled; self.timeout=timeout; self.monotonic=monotonic; self.listener=None
         if type(max_request) is not int or not 0<max_request<=MAX_RESPONSE:reject()

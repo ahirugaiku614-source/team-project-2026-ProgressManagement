@@ -3,10 +3,16 @@
 本文・OID・ref・絶対パスは入出力に含めない。依存注入はサーバー設定だけで行い、
 HTTPパラメーターから模擬providerや模擬検証器を選択する機能は設けない。
 """
+import asyncio
+from contextlib import asynccontextmanager, contextmanager, ExitStack
+import heapq
 import logging
+import os
+import threading
 import time
-from contextlib import contextmanager, ExitStack
+import weakref
 from datetime import datetime
+from types import SimpleNamespace
 from uuid import UUID
 
 from fastapi import APIRouter, Depends, HTTPException, Request, Response
@@ -14,6 +20,7 @@ from fastapi.exceptions import RequestValidationError
 from fastapi.routing import APIRoute
 from fastapi.responses import JSONResponse
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
+from sqlalchemy import text
 from sqlalchemy.orm import Session
 
 from app import models
@@ -21,14 +28,240 @@ from app.db.database import get_db
 from app.project_storage import get_project_storage, StorageConflict, StorageUnavailable
 from app.review_git import ReviewInvalid, ReviewLimit
 from app.submission_targets import TargetForbidden, TargetInvalid, TargetConflict
-from app.submissions import lock_target, lock_target_readonly, submit
+from app.submissions import lock_target, lock_target_readonly, validate_readonly_target_row, submit
 from app.submission_api import SubmissionRequest
-from app.submission_provider import get_submission_provider, ProviderUnavailable
+from app.submission_provider import (
+    EditorAuthenticationDenied,
+    EditorAuthorizationDenied,
+    ProviderUnavailable,
+    get_submission_provider,
+)
 from app.submission_authorization import DeniedSessionVerifier, VerifiedSession, check_session
 from app.task_review import TaskReviewService, TaskReviewError, DeniedWorkspaces
 from app.task_review_lifecycle import require_lifecycle
 
-EDITOR_GATE_SLOW_LOG_MS = 500.0
+EDITOR_GATE_SLOW_LOG_MS = float(os.environ.get('EDITOR_GATE_SLOW_LOG_MS', '500'))
+# イベントループ上で優先度付き同時実行数を制御し、1ワーカー当たりのDB/GIL競合と
+# 静的アセット群による0.7s WebSocket期限検査の待ち行列飢餓を同時に防ぐ。
+_GATE_ASYNC_GATES: weakref.WeakKeyDictionary = weakref.WeakKeyDictionary()
+
+
+class _PriorityAsyncGate:
+    """全体の同時DB実行数をmax_activeに抑えつつ、WebSocket期限検査(priority=0)を優先する。"""
+
+    def __init__(self, max_active=2, max_low=1):
+        self._max_active = max_active
+        self._max_low = max_low
+        self._active = 0
+        self._low_active = 0
+        self._seq = 0
+        self._waiters = []
+
+    @asynccontextmanager
+    async def slot(self, priority):
+        while self._waiters and self._waiters[0][2].done():
+            heapq.heappop(self._waiters)
+        is_low = priority > 0
+        can_enter = (
+            self._active < self._max_active
+            and (not self._waiters or self._waiters[0][0] > priority)
+            and (not is_low or (self._active == self._low_active and self._low_active < self._max_low))
+        )
+        if can_enter:
+            self._active += 1
+            if is_low:
+                self._low_active += 1
+        else:
+            loop = asyncio.get_running_loop()
+            fut = loop.create_future()
+            self._seq += 1
+            heapq.heappush(self._waiters, (priority, self._seq, fut))
+            try:
+                await fut
+            except BaseException:
+                if fut.done() and not fut.cancelled():
+                    self._release(is_low)
+                raise
+        try:
+            yield
+        finally:
+            self._release(is_low)
+
+    def _release(self, was_low):
+        self._active -= 1
+        if was_low:
+            self._low_active -= 1
+        while self._waiters:
+            prio, _, fut = self._waiters[0]
+            if fut.done():
+                heapq.heappop(self._waiters)
+                continue
+            if prio == 0 and self._active < self._max_active:
+                heapq.heappop(self._waiters)
+                self._active += 1
+                fut.set_result(None)
+                continue
+            if prio > 0 and self._active == self._low_active and self._low_active < self._max_low:
+                heapq.heappop(self._waiters)
+                self._active += 1
+                self._low_active += 1
+                fut.set_result(None)
+                continue
+            break
+
+
+def _get_gate_admission():
+    loop = asyncio.get_running_loop()
+    gate = _GATE_ASYNC_GATES.get(loop)
+    if gate is None:
+        max_low = max(1, min(4, int(os.environ.get('EDITOR_GATE_MAX_CONCURRENCY', '1'))))
+        max_active = max(max_low, min(8, int(os.environ.get('EDITOR_GATE_TOTAL_CONCURRENCY', '2'))))
+        gate = _PriorityAsyncGate(max_active=max_active, max_low=max_low)
+        _GATE_ASYNC_GATES[loop] = gate
+    return gate
+_POSTGRES_GATE_ACCESS_SQL = text("""
+SELECT a.session_id AS session_id,
+       a.workspace_id AS workspace_id,
+       a.expires_at AS access_expires_at,
+       s.id AS s_id,
+       s.basis_id AS s_basis_id,
+       s.member_id AS s_member_id,
+       s.capture_policy AS s_capture_policy,
+       s.revoked_at AS s_revoked_at,
+       s.expires_at AS s_expires_at,
+       b.id AS b_id,
+       b.member_id AS b_member_id,
+       b.team_id AS b_team_id,
+       b.project_id AS b_project_id,
+       b.task_id AS b_task_id,
+       b.workspace_id AS b_workspace_id,
+       b.source_generation AS b_source_generation,
+       b.folder_path AS b_folder_path,
+       b.binding_version AS b_binding_version,
+       b.base_commit AS b_base_commit,
+       b.policy_version AS b_policy_version,
+       b.state AS b_state,
+       u.id AS u_id,
+       u.firebase_uid AS u_firebase_uid
+FROM work_editor_access AS a
+LEFT JOIN work_editing_sessions AS s ON s.id = a.session_id
+LEFT JOIN work_bases AS b ON b.id = s.basis_id
+LEFT JOIN users AS u ON u.id = s.member_id
+WHERE a.token_digest = :digest
+  AND a.workspace_id = :workspace_id
+  AND a.expires_at > :now
+LIMIT 1
+""")
+
+
+_POSTGRES_GATE_ACCESS_AND_LOCK_SQL = text("""
+/* editor_gate_ordered_shared_locks */
+WITH lock_cfg AS MATERIALIZED (
+    SELECT set_config('lock_timeout', '5000', true)
+),
+access_row AS MATERIALIZED (
+    SELECT a.session_id AS session_id,
+           a.workspace_id AS workspace_id,
+           a.expires_at AS access_expires_at,
+           s.id AS s_id,
+           s.basis_id AS s_basis_id,
+           s.member_id AS s_member_id,
+           s.capture_policy AS s_capture_policy,
+           s.revoked_at AS s_revoked_at,
+           s.expires_at AS s_expires_at,
+           b.id AS b_id,
+           b.member_id AS b_member_id,
+           b.team_id AS b_team_id,
+           b.project_id AS b_project_id,
+           b.task_id AS b_task_id,
+           b.workspace_id AS b_workspace_id,
+           b.source_generation AS b_source_generation,
+           b.folder_path AS b_folder_path,
+           b.binding_version AS b_binding_version,
+           b.base_commit AS b_base_commit,
+           b.policy_version AS b_policy_version,
+           b.state AS b_state,
+           u.id AS u_id,
+           u.firebase_uid AS u_firebase_uid
+    FROM work_editor_access AS a
+    LEFT JOIN work_editing_sessions AS s ON s.id = a.session_id
+    LEFT JOIN work_bases AS b ON b.id = s.basis_id
+    LEFT JOIN users AS u ON u.id = s.member_id
+    WHERE a.token_digest = :digest
+      AND a.workspace_id = :workspace_id
+      AND a.expires_at > :now
+    LIMIT 1
+),
+actor_row AS MATERIALIZED (
+    SELECT u.id
+    FROM users AS u
+    CROSS JOIN lock_cfg
+    JOIN access_row AS ar ON u.id = ar.s_member_id
+),
+project_row AS MATERIALIZED (
+    SELECT p.id, p.team_id
+    FROM projects AS p
+    JOIN access_row AS ar ON p.id = ar.b_project_id AND p.team_id = ar.b_team_id
+    JOIN actor_row ON TRUE
+    FOR SHARE OF p
+),
+project_order AS MATERIALIZED (
+    SELECT count(*) AS completed FROM project_row
+),
+member_row AS MATERIALIZED (
+    SELECT m.team_id, m.user_id
+    FROM team_members AS m
+    CROSS JOIN project_order
+    JOIN access_row AS ar ON m.team_id = ar.b_team_id AND m.user_id = ar.s_member_id
+    FOR SHARE OF m
+),
+member_order AS MATERIALIZED (
+    SELECT count(*) AS completed FROM member_row
+),
+task_row AS MATERIALIZED (
+    SELECT t.id, t.team_id, t.assignee_id
+    FROM tasks AS t
+    CROSS JOIN member_order
+    JOIN access_row AS ar ON t.id = ar.b_task_id AND t.team_id = ar.b_team_id
+    FOR SHARE OF t
+),
+task_order AS MATERIALIZED (
+    SELECT count(*) AS completed FROM task_row
+),
+target_row AS MATERIALIZED (
+    SELECT st.task_id, st.project_id, st.student_id, st.folder_path
+    FROM task_submission_targets AS st
+    CROSS JOIN task_order
+    JOIN access_row AS ar ON st.task_id = ar.b_task_id
+    FOR SHARE OF st
+),
+target_order AS MATERIALIZED (
+    SELECT count(*) AS completed FROM target_row
+),
+revision_row AS MATERIALIZED (
+    SELECT r.generation AS revision_generation
+    FROM work_workspace_revisions AS r
+    CROSS JOIN target_order
+    JOIN access_row AS ar ON r.workspace_id = ar.b_workspace_id
+)
+SELECT ar.*,
+       EXISTS(SELECT 1 FROM actor_row) AS actor_exists,
+       project_row.id AS project_id,
+       member_row.user_id AS member_user_id,
+       task_row.id AS task_id,
+       task_row.assignee_id AS task_assignee_id,
+       target_row.task_id AS target_task_id,
+       target_row.project_id AS target_project_id,
+       target_row.student_id AS target_student_id,
+       target_row.folder_path AS target_folder_path,
+       revision_row.revision_generation AS revision_generation
+FROM access_row AS ar
+LEFT JOIN project_row ON TRUE
+LEFT JOIN member_row ON TRUE
+LEFT JOIN task_row ON TRUE
+LEFT JOIN target_row ON TRUE
+LEFT JOIN revision_row ON TRUE
+""")
 
 
 class PublicError(Exception):
@@ -287,7 +520,7 @@ def create_task_review_router(member_resolver):
         session = runtime.service.db.get(models.WorkEditingSession, str(payload.session_id))
         if session is None or session.basis_id != basis.id:raise PublicError(403, 'REVIEW_FORBIDDEN')
         target = lock_target(runtime.service.db, user, team_id, project_id, task_id)
-        runtime.sessions.verify(target, session.id, basis.source_generation)
+        runtime.sessions.verify(target, session.id, basis.source_generation, prelocked_target=target)
         token = secrets.token_urlsafe(32)
         from datetime import timedelta
         now = datetime.utcnow()
@@ -310,14 +543,34 @@ def create_task_review_router(member_resolver):
             samesite='strict', path=path, max_age=60)
         return {'url': path, 'expires_at': expires}
 
+    @router.post(root + '/{basis_id}/provision')
+    def provision_basis(team_id: int, project_id: int, task_id: int, basis_id: UUID,
+                        payload: EmptyInput | None = None,
+                        user=Depends(member_resolver), runtime=Depends(get_work_environment)):
+        basis = scope(runtime.service, user, team_id, project_id, task_id, basis_id)
+        return runtime.provision_basis(user, basis, retry=True)
+
+    async def _gate_admission(request: Request):
+        gate = _get_gate_admission()
+        priority = 0 if request.headers.get('x-editor-lease-probe') == '1' else 1
+        waited_from = time.perf_counter()
+        async with gate.slot(priority):
+            wait_ms = (time.perf_counter() - waited_from) * 1000
+            if wait_ms >= EDITOR_GATE_SLOW_LOG_MS:
+                logging.getLogger(__name__).warning(
+                    'Editor gate queue wait prio=%d wait_ms=%.1f', priority, wait_ms)
+            yield
+
     @router.get('/api/editor-gateway/{workspace_id}')
-    def editor_gate(workspace_id: UUID, request: Request, runtime=Depends(get_gateway_environment)):
+    def editor_gate(workspace_id: UUID, request: Request, _slot=Depends(_gate_admission),
+                    runtime=Depends(get_gateway_environment)):
         import re
         from app.submissions import token_digest
         started = time.perf_counter()
         connection_checkout_ms = capability_identity_ms = workspace_ms = 0.0
         stage = 'capability'
         outcome = 'denied'
+        is_auth_request = (request.headers.get('x-editor-auth-request') == '1')
         try:
             if not runtime.editor_gateway:raise PublicError(503, 'EDITOR_GATEWAY_UNAVAILABLE')
             token = request.cookies.get('work_editor_' + str(workspace_id), '')
@@ -328,8 +581,78 @@ def create_task_review_router(member_resolver):
             connection_checkout_ms = (time.perf_counter() - checkout_started) * 1000
             from app.work_environment import EditingSessions
             capability_started = time.perf_counter()
+            is_editing_sessions = isinstance(runtime.sessions, EditingSessions)
+            use_combined_pg = (
+                is_editing_sessions
+                and db.get_bind().dialect.name == 'postgresql'
+                and getattr(runtime.sessions, 'target_locker', None) is lock_target_readonly
+            )
+            prelocked_target = None
+            preloaded_revision = None
             try:
-                if isinstance(runtime.sessions, EditingSessions):
+                if is_editing_sessions and db.get_bind().dialect.name == 'postgresql':
+                    stage = 'capability_identity'
+                    params = {
+                        'digest': token_digest(token),
+                        'workspace_id': str(workspace_id),
+                        'now': datetime.utcnow(),
+                    }
+                    if use_combined_pg:
+                        from app.db.prepared import ensure_prepared, execute_prepared
+                        ensure_prepared(db, (
+                            ('p1_gate_access_lock_v2', 'text, text, timestamp', _POSTGRES_GATE_ACCESS_AND_LOCK_SQL, ('digest', 'workspace_id', 'now')),
+                        ))
+                        mapped = execute_prepared(
+                            db, 'p1_gate_access_lock_v2', _POSTGRES_GATE_ACCESS_AND_LOCK_SQL,
+                            params, ('digest', 'workspace_id', 'now'), fallback_on_missing=True,
+                        ).mappings().first()
+                    else:
+                        mapped = db.execute(_POSTGRES_GATE_ACCESS_SQL, params).mappings().first()
+                    if mapped is None:
+                        records = None
+                    else:
+                        access = SimpleNamespace(
+                            session_id=mapped['session_id'],
+                            workspace_id=mapped['workspace_id'],
+                            expires_at=mapped['access_expires_at'],
+                        )
+                        session = SimpleNamespace(
+                            id=mapped['s_id'],
+                            basis_id=mapped['s_basis_id'],
+                            member_id=mapped['s_member_id'],
+                            capture_policy=mapped['s_capture_policy'],
+                            revoked_at=mapped['s_revoked_at'],
+                            expires_at=mapped['s_expires_at'],
+                        ) if mapped['s_id'] is not None else None
+                        basis = SimpleNamespace(
+                            id=mapped['b_id'],
+                            member_id=mapped['b_member_id'],
+                            team_id=mapped['b_team_id'],
+                            project_id=mapped['b_project_id'],
+                            task_id=mapped['b_task_id'],
+                            workspace_id=mapped['b_workspace_id'],
+                            source_generation=mapped['b_source_generation'],
+                            folder_path=mapped['b_folder_path'],
+                            binding_version=mapped['b_binding_version'],
+                            base_commit=mapped['b_base_commit'],
+                            policy_version=mapped['b_policy_version'],
+                            state=mapped['b_state'],
+                        ) if mapped['b_id'] is not None else None
+                        actor = models.User(id=mapped['u_id'], firebase_uid=mapped['u_firebase_uid']) if mapped['u_id'] is not None else None
+                        records = (access, session, basis, actor)
+                        if (use_combined_pg and session is not None and basis is not None
+                                and actor is not None
+                                and session.capture_policy == runtime.sessions.capture_policy
+                                and session.revoked_at is None
+                                and session.expires_at > params['now']
+                                and basis.state == 'ACTIVE'
+                                and basis.member_id == session.member_id
+                                and basis.workspace_id == str(workspace_id)):
+                            prelocked_target = validate_readonly_target_row(
+                                mapped, basis.team_id, basis.project_id, basis.task_id, actor.id)
+                            rev_gen = mapped['revision_generation']
+                            preloaded_revision = SimpleNamespace(generation=rev_gen) if rev_gen is not None else None
+                elif is_editing_sessions:
                     stage = 'capability_identity'
                     records = (db.query(models.WorkEditorAccess, models.WorkEditingSession,
                                          models.WorkBasis, models.User)
@@ -347,7 +670,7 @@ def create_task_review_router(member_resolver):
                     access = db.get(models.WorkEditorAccess, token_digest(token))
             finally:
                 capability_identity_ms = (time.perf_counter() - capability_started) * 1000
-            if isinstance(runtime.sessions, EditingSessions):
+            if is_editing_sessions:
                 if records is None:
                     raise PublicError(401, 'AUTHENTICATION_REQUIRED')
                 access, session, basis, actor = records
@@ -357,10 +680,13 @@ def create_task_review_router(member_resolver):
             stage = 'workspace_authorization'
             workspace_started = time.perf_counter()
             try:
-                if isinstance(runtime.sessions, EditingSessions):
+                if is_editing_sessions:
                     if records is not None:
-                        runtime.sessions.verify_workspace(
-                            str(workspace_id), access.session_id, records=(session, basis, actor))
+                        kwargs = {'records': (session, basis, actor)}
+                        if prelocked_target is not None:
+                            kwargs['prelocked_target'] = prelocked_target
+                            kwargs['preloaded_revision'] = preloaded_revision
+                        runtime.sessions.verify_workspace(str(workspace_id), access.session_id, **kwargs)
                     else:
                         runtime.sessions.verify_workspace(str(workspace_id), access.session_id)
                 else:
@@ -370,14 +696,31 @@ def create_task_review_router(member_resolver):
                     if basis is None or basis.workspace_id != str(workspace_id):raise PublicError(403, 'REVIEW_FORBIDDEN')
                     actor = db.get(models.User, session.member_id)
                     target = lock_target(db,actor,basis.team_id,basis.project_id,basis.task_id)
-                    runtime.sessions.verify(target, session.id, basis.source_generation)
+                    runtime.sessions.verify(target, session.id, basis.source_generation, prelocked_target=target)
             finally:
                 workspace_ms = (time.perf_counter() - workspace_started) * 1000
             # auth_request専用の読取り。cookie更新・収集・復旧は行わない。
             outcome = 'authorized'
             return Response(status_code=204)
+        except EditorAuthenticationDenied:
+            if is_auth_request:
+                raise PublicError(401, 'AUTHENTICATION_REQUIRED') from None
+            raise
+        except EditorAuthorizationDenied:
+            if is_auth_request:
+                raise PublicError(403, 'REVIEW_FORBIDDEN') from None
+            raise
+        except (TargetForbidden, TargetInvalid, TargetConflict):
+            if is_auth_request:
+                raise PublicError(403, 'REVIEW_FORBIDDEN') from None
+            raise
         finally:
             total_ms = (time.perf_counter() - started) * 1000
+            if getattr(runtime, '_owns_gateway_db', False):
+                try:
+                    runtime.service.db.close()
+                except Exception:
+                    pass
             logging.getLogger(__name__).log(
                 logging.WARNING if total_ms >= EDITOR_GATE_SLOW_LOG_MS else logging.DEBUG,
                 'Editor gate timing outcome=%s stage=%s connection_checkout_ms=%.1f '
