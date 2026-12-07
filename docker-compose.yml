@@ -8,18 +8,21 @@ services:
       - "8000:8000"
     volumes:
       - ./backend:/app
+      - ./backend:/backend:ro
+      - ./docs:/docs
+      - ./artifacts:/artifacts
       - project_storage:/var/lib/team-projects
     environment:
       PORT: "8000"
       PROJECT_STORAGE_ROOT: /var/lib/team-projects
-      POSTGRES_USER: ${POSTGRES_USER:?Set POSTGRES_USER in .env}
-      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?Set POSTGRES_PASSWORD in .env}
-      POSTGRES_DB: ${POSTGRES_DB:?Set POSTGRES_DB in .env}
-      POSTGRES_HOST: db
+      POSTGRES_USER: ${DEV_POSTGRES_APP_USER:?Set DEV_POSTGRES_APP_USER in .env}
+      POSTGRES_PASSWORD: ${DEV_POSTGRES_APP_PASSWORD:?Set DEV_POSTGRES_APP_PASSWORD in .env}
+      POSTGRES_DB: ${DEV_POSTGRES_DB:?Set DEV_POSTGRES_DB in .env}
+      POSTGRES_HOST: db_dev
       POSTGRES_PORT: "5432"
     depends_on:
-      - db
-
+      db_dev:
+        condition: service_healthy
   # フロントエンド（Vue.js / Vite）
   frontend:
     build: ./frontend
@@ -43,6 +46,24 @@ services:
       - "5432:5432"
     volumes:
       - postgres_data:/var/lib/postgresql/data
+
+  # 隔離された開発用DB。既存のdb/postgres_dataは引き続き変更しない。
+  db_dev:
+    image: postgres:15-alpine
+    container_name: team_progress_dev_db
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: ${DEV_POSTGRES_ADMIN_USER:?Set DEV_POSTGRES_ADMIN_USER in .env}
+      POSTGRES_PASSWORD: ${DEV_POSTGRES_ADMIN_PASSWORD:?Set DEV_POSTGRES_ADMIN_PASSWORD in .env}
+      POSTGRES_DB: ${DEV_POSTGRES_DB:?Set DEV_POSTGRES_DB in .env}
+    healthcheck:
+      test: ["CMD", "pg_isready", "-U", "${DEV_POSTGRES_ADMIN_USER:?Set DEV_POSTGRES_ADMIN_USER in .env}", "-d", "${DEV_POSTGRES_DB:?Set DEV_POSTGRES_DB in .env}"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+      start_period: 5s
+    volumes:
+      - postgres_dev_data:/var/lib/postgresql/data
 
   
   # ブラウザ版 VS Code（ローカル検証用）
@@ -76,6 +97,8 @@ services:
 
 volumes:
   postgres_data:
+  postgres_dev_data:
+    name: team_progress_dev_postgres_data
   project_storage:
   code_server_workspace:
   code_server_config:

@@ -1,3 +1,4 @@
+from contextlib import asynccontextmanager
 from fastapi import FastAPI, Depends, HTTPException, Response, Query
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.exceptions import RequestValidationError
@@ -16,12 +17,25 @@ from app.change_request_reviews import decide_change_request, ReviewForbidden, R
 from app.change_request_integration import integrate_change_request
 from app.review_git import ReviewInvalid, ReviewLimit
 from app.project_storage import get_project_storage, ProjectStorage, StorageConflict, StorageUnavailable
+from app.message_retention_scheduler import MessageRetentionScheduler
 
 # 従来の初期テーブルだけを自動生成する。レビュー判定テーブルは自動reloadで
 # 稼働DBへ作成せず、003マイグレーションを明示的に適用した場合だけ利用する。
 create_startup_tables(engine)
 
-app = FastAPI()
+message_retention_scheduler = MessageRetentionScheduler(engine)
+
+
+@asynccontextmanager
+async def lifespan(_app):
+    message_retention_scheduler.start()
+    try:
+        yield
+    finally:
+        message_retention_scheduler.stop()
+
+
+app = FastAPI(lifespan=lifespan)
 
 
 @app.exception_handler(RequestValidationError)
@@ -496,6 +510,278 @@ def get_accessible_project(
     if not project:
         raise HTTPException(status_code=404, detail="Project not found")
     return project
+
+
+@app.get(
+    "/api/teams/{team_id}/projects/{project_id}/messages",
+    response_model=List[schemas.ChatMessageResponse],
+)
+def get_project_messages(
+    team_id: int,
+    project_id: int,
+    limit: int = Query(default=50, ge=1, le=100),
+    before_id: int | None = Query(default=None, gt=0),
+    after_id: int | None = Query(default=None, gt=0),
+    project: models.Project = Depends(get_accessible_project),
+    user: models.User = Depends(get_project_team_member),
+    db: Session = Depends(get_db),
+):
+    query = db.query(models.ChatMessage, models.User.name).join(
+        models.User, models.ChatMessage.user_id == models.User.id
+    ).filter(models.ChatMessage.project_id == project.id)
+    if after_id is not None:
+        query = query.filter(models.ChatMessage.id > after_id).order_by(models.ChatMessage.id.asc())
+        rows = query.limit(limit).all()
+    else:
+        if before_id is not None:
+            query = query.filter(models.ChatMessage.id < before_id)
+        rows = query.order_by(models.ChatMessage.id.desc()).limit(limit).all()
+        rows.reverse()
+    return [
+        schemas.ChatMessageResponse(
+            id=message.id, project_id=message.project_id, user_id=message.user_id,
+            sender_name=name, message=message.message,
+            created_at=message.created_at, updated_at=message.updated_at,
+        )
+        for message, name in rows
+    ]
+
+
+@app.post(
+    "/api/teams/{team_id}/projects/{project_id}/messages",
+    response_model=schemas.ChatMessageResponse,
+    status_code=201,
+)
+def create_project_message(
+    team_id: int,
+    project_id: int,
+    message_in: schemas.ChatMessageCreate,
+    project: models.Project = Depends(get_accessible_project),
+    user: models.User = Depends(get_project_team_member),
+    db: Session = Depends(get_db),
+):
+    message = models.ChatMessage(project_id=project.id, user_id=user.id, message=message_in.message)
+    db.add(message)
+    db.commit()
+    db.refresh(message)
+    return schemas.ChatMessageResponse(
+        id=message.id, project_id=message.project_id, user_id=message.user_id,
+        sender_name=user.name, message=message.message,
+        created_at=message.created_at, updated_at=message.updated_at,
+    )
+
+
+def direct_conversation_response(db: Session, conversation: models.DirectConversation, user: models.User):
+    other_user_id = (
+        conversation.user2_id if conversation.user1_id == user.id else conversation.user1_id
+    )
+    other_user = db.get(models.User, other_user_id)
+    latest_message = db.query(models.DirectMessage).filter(
+        models.DirectMessage.conversation_id == conversation.id,
+    ).order_by(models.DirectMessage.id.desc()).first()
+    return schemas.DirectConversationResponse(
+        id=conversation.id,
+        team_id=conversation.team_id,
+        user1_id=conversation.user1_id,
+        user2_id=conversation.user2_id,
+        created_at=conversation.created_at,
+        other_user_name=other_user.name,
+        other_user_email=other_user.email,
+        latest_message=latest_message.message if latest_message else None,
+        latest_message_at=latest_message.created_at if latest_message else None,
+    )
+
+
+def get_accessible_direct_conversation(
+    team_id: int,
+    conversation_id: int,
+    user: models.User,
+    db: Session,
+) -> models.DirectConversation:
+    conversation = db.query(models.DirectConversation).filter(
+        models.DirectConversation.id == conversation_id,
+        models.DirectConversation.team_id == team_id,
+        (
+            (models.DirectConversation.user1_id == user.id)
+            | (models.DirectConversation.user2_id == user.id)
+        ),
+    ).first()
+    if not conversation:
+        raise HTTPException(status_code=404, detail="Conversation not found")
+    return conversation
+
+
+@app.get(
+    "/api/teams/{team_id}/direct-members",
+    response_model=List[schemas.TeamMemberResponse],
+)
+def get_direct_members(
+    team_id: int,
+    user: models.User = Depends(get_project_team_member),
+    db: Session = Depends(get_db),
+):
+    return db.query(
+        models.TeamMember.user_id,
+        models.User.name,
+        models.User.email,
+        models.TeamMember.role,
+        models.TeamMember.joined_at,
+    ).join(
+        models.User, models.TeamMember.user_id == models.User.id
+    ).filter(
+        models.TeamMember.team_id == team_id,
+        models.TeamMember.user_id != user.id,
+    ).order_by(models.User.name, models.TeamMember.user_id).all()
+
+
+@app.get(
+    "/api/teams/{team_id}/conversations",
+    response_model=List[schemas.DirectConversationResponse],
+)
+def get_direct_conversations(
+    team_id: int,
+    user: models.User = Depends(get_project_team_member),
+    db: Session = Depends(get_db),
+):
+    conversations = db.query(models.DirectConversation).filter(
+        models.DirectConversation.team_id == team_id,
+        (
+            (models.DirectConversation.user1_id == user.id)
+            | (models.DirectConversation.user2_id == user.id)
+        ),
+    ).all()
+    results = [
+        direct_conversation_response(db, conversation, user)
+        for conversation in conversations
+    ]
+    results.sort(
+        key=lambda item: (item.latest_message_at or item.created_at, item.id),
+        reverse=True,
+    )
+    return results
+
+
+@app.post(
+    "/api/teams/{team_id}/conversations",
+    response_model=schemas.DirectConversationResponse,
+)
+def get_or_create_direct_conversation(
+    team_id: int,
+    conversation_in: schemas.DirectConversationCreate,
+    response: Response,
+    user: models.User = Depends(get_project_team_member),
+    db: Session = Depends(get_db),
+):
+    target_user_id = conversation_in.target_user_id
+    if target_user_id == user.id:
+        raise HTTPException(status_code=400, detail="Cannot create a conversation with yourself")
+    target_membership = db.query(models.TeamMember).filter(
+        models.TeamMember.team_id == team_id,
+        models.TeamMember.user_id == target_user_id,
+    ).first()
+    if not target_membership:
+        raise HTTPException(status_code=404, detail="Team member not found")
+
+    user1_id, user2_id = sorted((user.id, target_user_id))
+
+    def find_existing():
+        return db.query(models.DirectConversation).filter(
+            models.DirectConversation.team_id == team_id,
+            models.DirectConversation.user1_id == user1_id,
+            models.DirectConversation.user2_id == user2_id,
+        ).first()
+
+    conversation = find_existing()
+    if conversation:
+        return direct_conversation_response(db, conversation, user)
+
+    conversation = models.DirectConversation(
+        team_id=team_id,
+        user1_id=user1_id,
+        user2_id=user2_id,
+    )
+    try:
+        db.add(conversation)
+        db.commit()
+        db.refresh(conversation)
+        response.status_code = 201
+    except IntegrityError:
+        db.rollback()
+        conversation = find_existing()
+        if not conversation:
+            raise
+    return direct_conversation_response(db, conversation, user)
+
+
+@app.get(
+    "/api/teams/{team_id}/conversations/{conversation_id}/messages",
+    response_model=List[schemas.DirectMessageResponse],
+)
+def get_direct_messages(
+    team_id: int,
+    conversation_id: int,
+    limit: int = Query(default=50, ge=1, le=100),
+    before_id: int | None = Query(default=None, gt=0),
+    after_id: int | None = Query(default=None, gt=0),
+    user: models.User = Depends(get_project_team_member),
+    db: Session = Depends(get_db),
+):
+    conversation = get_accessible_direct_conversation(team_id, conversation_id, user, db)
+    query = db.query(models.DirectMessage, models.User.name).join(
+        models.User, models.DirectMessage.sender_id == models.User.id
+    ).filter(models.DirectMessage.conversation_id == conversation.id)
+    if after_id is not None:
+        query = query.filter(models.DirectMessage.id > after_id).order_by(models.DirectMessage.id.asc())
+        rows = query.limit(limit).all()
+    else:
+        if before_id is not None:
+            query = query.filter(models.DirectMessage.id < before_id)
+        rows = query.order_by(models.DirectMessage.id.desc()).limit(limit).all()
+        rows.reverse()
+    return [
+        schemas.DirectMessageResponse(
+            id=message.id,
+            conversation_id=message.conversation_id,
+            sender_id=message.sender_id,
+            sender_name=name,
+            message=message.message,
+            created_at=message.created_at,
+            updated_at=message.updated_at,
+        )
+        for message, name in rows
+    ]
+
+
+@app.post(
+    "/api/teams/{team_id}/conversations/{conversation_id}/messages",
+    response_model=schemas.DirectMessageResponse,
+    status_code=201,
+)
+def create_direct_message(
+    team_id: int,
+    conversation_id: int,
+    message_in: schemas.DirectMessageCreate,
+    user: models.User = Depends(get_project_team_member),
+    db: Session = Depends(get_db),
+):
+    conversation = get_accessible_direct_conversation(team_id, conversation_id, user, db)
+    message = models.DirectMessage(
+        conversation_id=conversation.id,
+        sender_id=user.id,
+        message=message_in.message,
+    )
+    db.add(message)
+    db.commit()
+    db.refresh(message)
+    return schemas.DirectMessageResponse(
+        id=message.id,
+        conversation_id=message.conversation_id,
+        sender_id=message.sender_id,
+        sender_name=user.name,
+        message=message.message,
+        created_at=message.created_at,
+        updated_at=message.updated_at,
+    )
 
 
 # 稼働基盤未準備の個人エディタ用制御API。既存の所属・Project対応の解決処理を再利用する。

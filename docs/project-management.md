@@ -124,21 +124,25 @@ DBボリュームを削除したり、DBを作り直したりする必要はあ�
 | 環境変数 | 用途 |
 | --- | --- |
 | DATABASE_URL | 直接起動時の接続URL。指定すれば他のDB設定より優先 |
-| POSTGRES_USER | DBユーザー。DATABASE_URL未指定時は必須 |
-| POSTGRES_PASSWORD | DBパスワード。DATABASE_URL未指定時は必須 |
-| POSTGRES_DB | DB名。DATABASE_URL未指定時は必須 |
-| POSTGRES_HOST | ホスト名。省略時はdb |
-| POSTGRES_PORT | ポート。省略時は5432 |
+| POSTGRES_USER / POSTGRES_PASSWORD / POSTGRES_DB | 既存の`db`サービス向け設定。既存ボリュームの初期化値を書き換えるものではありません |
+| DEV_POSTGRES_ADMIN_USER / DEV_POSTGRES_ADMIN_PASSWORD | 新しい開発DBの初期化専用管理者 |
+| DEV_POSTGRES_APP_USER / DEV_POSTGRES_APP_PASSWORD | backendが使う非superuserアプリケーションロール |
+| DEV_POSTGRES_DB | 新しい開発DB名 |
+| POSTGRES_HOST | backendの接続先。Composeでは`db_dev` |
+| POSTGRES_PORT | backendの接続ポート。Compose内部では5432 |
+| DATABASE_URL | 直接起動時の接続URL。指定すれば他のbackend接続設定より優先 |
 
-Composeはルートの`.env`から`POSTGRES_USER`・`POSTGRES_PASSWORD`・`POSTGRES_DB`を読み取り、
-backendとdbの両サービスに同じ値を渡します。backendの接続先はサービス名`db`、内部ポート5432です。
-Composeで起動するbackendには`DATABASE_URL`を渡さず、この3項目を共通の設定元にしています。
-必須値がなければ起動前にエラーになります。実際の値を含む`.env`や接続URLはコミットしません。
+Composeのbackendは`DEV_POSTGRES_APP_USER`・`DEV_POSTGRES_APP_PASSWORD`・`DEV_POSTGRES_DB`を
+標準の`POSTGRES_*`環境変数へ割り当て、サービス`db_dev`へ接続します。
+`db_dev`はPostgreSQL 15と専用ボリューム`team_progress_dev_postgres_data`を使い、
+既存の`db`サービスおよび`postgres_data`ボリュームとは分離されています。
+新DBの初期管理者資格情報はbackendへ渡しません。`.env`内の既存値は変更せず、
+新しい`DEV_POSTGRES_*`値を追加してください。秘密値を含む`.env`はコミットしません。
 
-ローカルでPythonを直接起動する場合、`.env`は自動読込されないので、シェルに環境変数を設定してください。
-ホスト名には`127.0.0.1`、ポートには公開ポートを指定します。
-個別の変数からのURL組み立てには`URL.create`を使い、パスワードに`@`や`/`などが含まれても扱えます。
-`DATABASE_URL`を直接指定する場合は、URL中のユーザー名・パスワードを適切にエンコードしてください。
+ローカルでPythonを直接起動する場合、`.env`は自動読込されないので、アプリ用ユーザーと
+パスワード、DB名に対応する標準`POSTGRES_*`環境変数を設定してください。
+接続先には`127.0.0.1`とホスト公開ポートを指定します。個別変数からのURL組み立てには
+`URL.create`を使い、URL中の特殊文字を適切に扱ってください。
 
 既存PostgreSQLボリュームのユーザー・パスワード・DB名を環境変数の変更だけで更新することはできません。
 既存DBで実際に使用している値を設定してください。今回、資格情報や既存ボリュームは変更していません。
