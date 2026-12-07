@@ -479,3 +479,202 @@ class AutoWorkspaceProvisioningTests(unittest.TestCase):
         other_target = SubmissionTarget(self.team.id, self.project.id, self.task.id, self.member.id + 999, 'assignments/task-1')
         with self.assertRaises(ProviderUnavailable):
             mapped.initialize_for_request(other_target, 'a' * 40, str(uuid4()), {'assignments/task-1/README.md': ('100644', b'hi\n')}, str(uuid4()))
+
+    def test_denied_provisioner_status_for_basis_handles_provisioning_row_safely(self):
+        from datetime import datetime
+        from app.task_review_api import get_work_environment
+
+        denied = DeniedProvisioner()
+        self.assertEqual(denied.status_for_basis(self.db, None, gateway_enabled=True)['provisioning_state'], 'NOT_PROVISIONED')
+
+        b = self.start()
+        now = datetime.utcnow()
+        self.db.add(models.WorkWorkspaceProvisioning(
+            workspace_id=b.workspace_id,
+            basis_id=b.id,
+            member_id=self.member.id,
+            team_id=b.team_id,
+            project_id=b.project_id,
+            task_id=b.task_id,
+            source_generation=b.source_generation,
+            state='PROVISIONING',
+            created_at=now,
+            updated_at=now,
+        ))
+        self.db.commit()
+
+        status = denied.status_for_basis(self.db, b, gateway_enabled=True)
+        self.assertEqual(status['provisioning_state'], 'PROVISIONING')
+        self.assertFalse(status['auto_connect_ready'])
+        self.assertIsNone(status['editor_path'])
+
+        denied_runtime = WorkEnvironment(self.service, self.sessions, editor_gateway=True, provisioner=denied)
+        self.main.app.dependency_overrides[get_work_environment] = lambda: denied_runtime
+        res = self.request('GET', '/environment')
+        self.assertEqual(res.status_code, 200, res.text)
+        body = res.json()
+        self.assertFalse(body['provisioning_enabled'])
+        self.assertEqual(body['provisioning_state'], 'PROVISIONING')
+        self.assertFalse(body['auto_connect_ready'])
+        self.assertIsNone(body['editor_path'])
+
+    def test_concurrent_provision_respects_member_and_total_capacity_limits(self):
+        import tempfile
+        import threading
+        from concurrent.futures import ThreadPoolExecutor
+        from datetime import datetime
+        from sqlalchemy import create_engine, event
+        from sqlalchemy.orm import sessionmaker
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            db_path = Path(tmpdir) / 'concurrent_prov.sqlite'
+            engine = create_engine(
+                f'sqlite:///{db_path}',
+                connect_args={'check_same_thread': False, 'timeout': 30},
+            )
+            try:
+                @event.listens_for(engine, 'connect')
+                def _set_pragma(dbapi_conn, _):
+                    cur = dbapi_conn.cursor()
+                    cur.execute('PRAGMA busy_timeout=30000')
+                    cur.close()
+
+                models.Base.metadata.create_all(bind=engine)
+                SessionLocal = sessionmaker(bind=engine, autocommit=False, autoflush=False)
+
+                seed_db = SessionLocal()
+                try:
+                    u1 = models.User(firebase_uid='u1', email='u1@example.com', name='U1')
+                    u2 = models.User(firebase_uid='u2', email='u2@example.com', name='U2')
+                    u3 = models.User(firebase_uid='u3', email='u3@example.com', name='U3')
+                    seed_db.add_all([u1, u2, u3])
+                    seed_db.flush()
+                    now = datetime.utcnow()
+                    bases = []
+                    for idx, (user, task_id) in enumerate([(u1, 1), (u1, 2), (u2, 3), (u3, 4)], 1):
+                        basis = models.WorkBasis(
+                            id=str(uuid4()),
+                            member_id=user.id,
+                            team_id=1,
+                            project_id=1,
+                            task_id=task_id,
+                            folder_path=f'assignments/task-{task_id}',
+                            binding_version='v1',
+                            base_commit='a' * 40,
+                            policy_version='v1',
+                            workspace_id=str(uuid4()),
+                            source_generation=1,
+                            state='ACTIVE',
+                            created_at=now,
+                        )
+                        seed_db.add(basis)
+                        bases.append((user.id, basis.id))
+                    seed_db.commit()
+                finally:
+                    seed_db.close()
+
+                class SlowFakeDriver(FakeRuntimeDriver):
+                    def __init__(self):
+                        super().__init__()
+                        self.entered = threading.Event()
+                        self.release = threading.Event()
+
+                    def provision(self, spec):
+                        self.entered.set()
+                        self.release.wait(timeout=5)
+                        return super().provision(spec)
+
+                # 1. メンバー別上限 (max_per_member=1, max_total=3): 同一メンバーへの同時要求は1件のみ許可
+                driver = SlowFakeDriver()
+                prov = WorkspaceProvisioner(driver, policy=ProvisioningPolicy(max_per_member=1, max_total=3))
+
+                def run_one(uid, bid, wait_for_first=False):
+                    if wait_for_first:
+                        self.assertTrue(driver.entered.wait(timeout=5))
+                    s = SessionLocal()
+                    try:
+                        actor = s.get(models.User, uid)
+                        basis = s.get(models.WorkBasis, bid)
+                        try:
+                            res = prov.provision(s, actor, basis)
+                            return ('OK', res['provisioning_state'])
+                        except TaskReviewError as exc:
+                            return ('ERR', exc.code)
+                    finally:
+                        s.close()
+
+                with ThreadPoolExecutor(max_workers=2) as pool:
+                    f1 = pool.submit(run_one, bases[0][0], bases[0][1], False)
+                    f2 = pool.submit(run_one, bases[1][0], bases[1][1], True)
+                    r2 = f2.result(timeout=10)
+                    driver.release.set()
+                    r1 = f1.result(timeout=10)
+
+                self.assertEqual(r1, ('OK', 'READY'))
+                self.assertEqual(r2, ('ERR', 'PROVISIONING_CAPACITY_EXCEEDED'))
+
+                # 2. 全体上限 (max_per_member=3, max_total=4): 別メンバーでも残り1枠を同時要求したら1件のみ許可
+                driver2 = SlowFakeDriver()
+                prov2 = WorkspaceProvisioner(driver2, policy=ProvisioningPolicy(max_per_member=3, max_total=4))
+                driver2.release.set()
+
+                def run_prov2(uid, bid):
+                    s = SessionLocal()
+                    try:
+                        actor = s.get(models.User, uid)
+                        basis = s.get(models.WorkBasis, bid)
+                        try:
+                            res = prov2.provision(s, actor, basis)
+                            return ('OK', res['provisioning_state'])
+                        except TaskReviewError as exc:
+                            return ('ERR', exc.code)
+                    finally:
+                        s.close()
+
+                with ThreadPoolExecutor(max_workers=2) as pool:
+                    f3 = pool.submit(run_prov2, bases[2][0], bases[2][1])
+                    f4 = pool.submit(run_prov2, bases[3][0], bases[3][1])
+                    self.assertEqual(f3.result(timeout=10), ('OK', 'READY'))
+                    self.assertEqual(f4.result(timeout=10), ('OK', 'READY'))
+
+                check_db = SessionLocal()
+                try:
+                    active_count = check_db.query(models.WorkWorkspaceProvisioning).filter(
+                        models.WorkWorkspaceProvisioning.state.in_(('PROVISIONING', 'READY'))
+                    ).count()
+                    self.assertEqual(active_count, 3)
+
+                    b_u2_2 = models.WorkBasis(
+                        id=str(uuid4()), member_id=bases[2][0], team_id=1, project_id=1, task_id=5,
+                        folder_path='assignments/task-5', binding_version='v1', base_commit='b' * 40,
+                        policy_version='v1', workspace_id=str(uuid4()),
+                        source_generation=1, state='ACTIVE', created_at=datetime.utcnow(),
+                    )
+                    b_u3_2 = models.WorkBasis(
+                        id=str(uuid4()), member_id=bases[3][0], team_id=1, project_id=1, task_id=6,
+                        folder_path='assignments/task-6', binding_version='v1', base_commit='c' * 40,
+                        policy_version='v1', workspace_id=str(uuid4()),
+                        source_generation=1, state='ACTIVE', created_at=datetime.utcnow(),
+                    )
+                    check_db.add_all([b_u2_2, b_u3_2])
+                    check_db.commit()
+                    b5_id, b6_id = b_u2_2.id, b_u3_2.id
+                finally:
+                    check_db.close()
+
+                with ThreadPoolExecutor(max_workers=2) as pool:
+                    fa = pool.submit(run_prov2, bases[2][0], b5_id)
+                    fb = pool.submit(run_prov2, bases[3][0], b6_id)
+                    results = sorted([fa.result(timeout=10), fb.result(timeout=10)])
+
+                self.assertEqual(results, [('ERR', 'PROVISIONING_CAPACITY_EXCEEDED'), ('OK', 'READY')])
+                verify_db = SessionLocal()
+                try:
+                    total_active = verify_db.query(models.WorkWorkspaceProvisioning).filter(
+                        models.WorkWorkspaceProvisioning.state.in_(('PROVISIONING', 'READY'))
+                    ).count()
+                    self.assertEqual(total_active, 4)
+                finally:
+                    verify_db.close()
+            finally:
+                engine.dispose()

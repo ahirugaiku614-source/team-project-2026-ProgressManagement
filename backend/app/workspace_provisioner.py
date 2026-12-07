@@ -3,10 +3,13 @@
 クライアント入力（ホスト名・URL・コンテナ名・パス・UID）は一切受け付けず、
 サーバー管理下のDBとランタイムドライバーのみを用いて冪等・安全に配備する。
 """
+from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import datetime
+import threading
 from uuid import UUID
 
+from sqlalchemy import text
 from sqlalchemy.exc import IntegrityError
 
 from app import models
@@ -20,6 +23,8 @@ from app.submission_provider import ProviderUnavailable, ProvisionerTimeout
 from app.task_review import TaskReviewError
 
 _ACTIVE_PROVISION_STATES = ('PROVISIONING', 'READY')
+_PROVISIONING_CAPACITY_LOCK_ID = 74290101
+_SQLITE_RESERVATION_LOCK = threading.RLock()
 
 
 def _canonical_uuid(value):
@@ -88,9 +93,6 @@ class DeniedProvisioner:
         row = (db.query(models.WorkWorkspaceProvisioning)
                .filter_by(workspace_id=basis.workspace_id).first()
                if basis is not None else None)
-        if row is not None and row.state == 'PROVISIONING':
-            self._recover_provisioning(db, row, basis)
-            row = db.get(models.WorkWorkspaceProvisioning, row.workspace_id, populate_existing=True)
         return _public_status(row, basis, gateway_enabled=gateway_enabled)
 
 
@@ -206,6 +208,37 @@ class WorkspaceProvisioner:
             )
             self.gateway_sync(active_rows)
 
+    @contextmanager
+    def _capacity_reservation_lock(self, db):
+        """上限確認とPROVISIONING予約をトランザクション内で直列化し、Docker起動前に解放する。"""
+        dialect = db.bind.dialect.name if db.bind is not None else ''
+        if dialect == 'postgresql':
+            db.execute(text('SELECT pg_advisory_xact_lock(:key)'), {'key': _PROVISIONING_CAPACITY_LOCK_ID})
+            yield
+        elif dialect == 'sqlite':
+            with _SQLITE_RESERVATION_LOCK:
+                if db.in_transaction():
+                    db.commit()
+                db.execute(text('BEGIN IMMEDIATE'))
+                yield
+        else:
+            yield
+
+    def _existing_row_response(self, db, actor, basis, row, *, retry):
+        if row.basis_id != _canonical_uuid(basis.id) or row.member_id != actor.id:
+            raise ProviderUnavailable('Provisioning ownership mismatch')
+        if row.state == 'READY':
+            if row.editor_upstream:
+                self._sync_routes(db, row.workspace_id, row.editor_upstream)
+            return _public_status(row, basis, gateway_enabled=True)
+        if row.state == 'PROVISIONING':
+            return _public_status(row, basis, gateway_enabled=True)
+        if row.state == 'RETIRED':
+            raise TaskReviewError('PROVISIONING_RETIRED')
+        if row.state == 'FAILED' and not retry:
+            return _public_status(row, basis, gateway_enabled=True)
+        return None
+
     def _check_capacity(self, db, member_id, *, excluding_workspace=None):
         q_total = db.query(models.WorkWorkspaceProvisioning).filter(
             models.WorkWorkspaceProvisioning.state.in_(_ACTIVE_PROVISION_STATES))
@@ -223,48 +256,59 @@ class WorkspaceProvisioner:
         now = self.clock()
         row = db.get(models.WorkWorkspaceProvisioning, spec.workspace_id, populate_existing=True)
         if row is not None:
-            if row.basis_id != spec.basis_id or row.member_id != actor.id:
-                raise ProviderUnavailable('Provisioning ownership mismatch')
-            if row.state == 'READY':
-                if row.editor_upstream:
-                    self._sync_routes(db, row.workspace_id, row.editor_upstream)
-                return _public_status(row, basis, gateway_enabled=True)
-            if row.state == 'PROVISIONING':
-                return _public_status(row, basis, gateway_enabled=True)
-            if row.state == 'RETIRED':
-                raise TaskReviewError('PROVISIONING_RETIRED')
-            if row.state == 'FAILED' and not retry:
-                return _public_status(row, basis, gateway_enabled=True)
-            self._check_capacity(db, actor.id, excluding_workspace=spec.workspace_id)
-            row.state = 'PROVISIONING'
-            row.failure_code = None
-            row.updated_at = now
-            db.commit()
-        else:
-            self._check_capacity(db, actor.id)
-            row = models.WorkWorkspaceProvisioning(
-                workspace_id=spec.workspace_id,
-                basis_id=spec.basis_id,
-                member_id=actor.id,
-                team_id=basis.team_id,
-                project_id=basis.project_id,
-                task_id=basis.task_id,
-                source_generation=basis.source_generation,
-                state='PROVISIONING',
-                editor_route_path=None,
-                failure_code=None,
-                created_at=now,
-                updated_at=now,
-            )
-            db.add(row)
-            try:
+            early = self._existing_row_response(db, actor, basis, row, retry=retry)
+            if early is not None:
+                return early
+
+        with self._capacity_reservation_lock(db):
+            row = db.get(models.WorkWorkspaceProvisioning, spec.workspace_id, populate_existing=True)
+            if row is not None:
+                try:
+                    early = self._existing_row_response(db, actor, basis, row, retry=retry)
+                except Exception:
+                    db.rollback()
+                    raise
+                if early is not None:
+                    db.rollback()
+                    return early
+                try:
+                    self._check_capacity(db, actor.id, excluding_workspace=spec.workspace_id)
+                except Exception:
+                    db.rollback()
+                    raise
+                row.state = 'PROVISIONING'
+                row.failure_code = None
+                row.updated_at = now
                 db.commit()
-            except IntegrityError:
-                db.rollback()
-                existing = db.get(models.WorkWorkspaceProvisioning, spec.workspace_id, populate_existing=True)
-                if existing is not None and existing.basis_id == spec.basis_id:
-                    return _public_status(existing, basis, gateway_enabled=True)
-                raise TaskReviewError('PROVISIONING_CONFLICT') from None
+            else:
+                try:
+                    self._check_capacity(db, actor.id)
+                except Exception:
+                    db.rollback()
+                    raise
+                row = models.WorkWorkspaceProvisioning(
+                    workspace_id=spec.workspace_id,
+                    basis_id=spec.basis_id,
+                    member_id=actor.id,
+                    team_id=basis.team_id,
+                    project_id=basis.project_id,
+                    task_id=basis.task_id,
+                    source_generation=basis.source_generation,
+                    state='PROVISIONING',
+                    editor_route_path=None,
+                    failure_code=None,
+                    created_at=now,
+                    updated_at=now,
+                )
+                db.add(row)
+                try:
+                    db.commit()
+                except IntegrityError:
+                    db.rollback()
+                    existing = db.get(models.WorkWorkspaceProvisioning, spec.workspace_id, populate_existing=True)
+                    if existing is not None and existing.basis_id == spec.basis_id:
+                        return _public_status(existing, basis, gateway_enabled=True)
+                    raise TaskReviewError('PROVISIONING_CONFLICT') from None
 
         try:
             runtime = self.driver.provision(spec)
