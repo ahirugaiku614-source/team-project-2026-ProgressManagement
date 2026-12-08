@@ -142,14 +142,28 @@ def install_backend(app,member_resolver,settings,*,enabled=False,collectors=(),g
     async def gateway(request:Request):
         override=app.dependency_overrides.get(get_db)
         owns_db=override is None
-        db=SessionLocal() if owns_db else override()
-        # gateはDBのcapabilityと現権限だけを読み、Git・初期化先には接続しない。
-        selected=sessions_factory(db,request) if sessions_factory else SnapshotEditingSessions(db)
-        # このfactoryは要求ごとの新規session検証器を作る。書込みAPIと共有しない。
-        selected.target_locker=lock_target_readonly
-        env=WorkEnvironment(TaskReviewService(db),selected,editor_gateway=gateway_enabled)
-        env._owns_gateway_db=owns_db
-        return env
+        gen=None
+        if owns_db:
+            db=SessionLocal()
+        else:
+            raw=override()
+            if hasattr(raw,'__next__'):
+                gen=raw
+                db=next(gen)
+            else:
+                db=raw
+        try:
+            # gateはDBのcapabilityと現権限だけを読み、Git・初期化先には接続しない。
+            selected=sessions_factory(db,request) if sessions_factory else SnapshotEditingSessions(db)
+            # このfactoryは要求ごとの新規session検証器を作る。書込みAPIと共有しない。
+            selected.target_locker=lock_target_readonly
+            env=WorkEnvironment(TaskReviewService(db),selected,editor_gateway=gateway_enabled)
+            env._owns_gateway_db=owns_db
+            yield env
+        finally:
+            if gen is not None:
+                try:gen.close()
+                except Exception:pass
     app.dependency_overrides[get_gateway_environment]=gateway
     from contextlib import asynccontextmanager
     from app.db.database import warm_postgres_pool

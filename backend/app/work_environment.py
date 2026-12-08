@@ -302,8 +302,27 @@ class WorkEnvironment:
         from app.workspace_provisioner import DeniedProvisioner
         self.provisioner = provisioner or DeniedProvisioner()
 
+    def _verify_unconfigured_target_access(self, db, actor, team, project, task):
+        """自動配備有効時に提出対象が未登録のタスクについて、既存と同じ所属・担当権限を検証する。"""
+        from app.submission_scope import TargetForbidden, TargetInvalid
+        if not isinstance(actor, models.User) or db.get(models.User, actor.id, populate_existing=True) is None:
+            raise TargetForbidden('Authenticated user required')
+        proj_row = db.query(models.Project).filter_by(id=project, team_id=team).first()
+        task_row = db.query(models.Task).filter_by(id=task, team_id=team).first()
+        if proj_row is None or task_row is None or task_row.project_id != project:
+            raise TargetInvalid('Task/project/team does not match')
+        if db.query(models.TeamMember).filter_by(team_id=team, user_id=actor.id).first() is None:
+            raise TargetForbidden('Current team membership required')
+        if task_row.assignee_id != actor.id:
+            raise TargetForbidden('Submission is restricted to the registered assigned student')
+
     def status(self, actor, team, project, task):
-        lock_target_readonly(self.service.db, actor, team, project, task)
+        db = self.service.db
+        if (getattr(self.provisioner, 'enabled', False)
+                and db.get(models.TaskSubmissionTarget, task, populate_existing=True) is None):
+            self._verify_unconfigured_target_access(db, actor, team, project, task)
+        else:
+            lock_target_readonly(db, actor, team, project, task)
         # statusは初期化・失効・セッション作成を実行しない。
         connected = isinstance(self.sessions, SnapshotEditingSessions) or not isinstance(self.sessions.authority, DeniedAuthority)
         from app.task_review import DeniedWorkspaces
@@ -425,6 +444,21 @@ class WorkEnvironment:
 
     def prepare(self, actor, team, project, task, request_id, previous=None, session_id=None):
         db = self.service.db
+        if (getattr(self.provisioner, 'enabled', False)
+                and db.get(models.TaskSubmissionTarget, task, populate_existing=True) is None):
+            from app.submission_targets import register_system_submission_target
+            try:
+                register_system_submission_target(
+                    db,
+                    actor=actor,
+                    team_id=team,
+                    project_id=project,
+                    task_id=task,
+                    student_id=actor.id,
+                )
+            except Exception:
+                db.rollback()
+                raise
         lock_target(db, actor, team, project, task)
         existing = db.query(models.WorkEnvironmentOperation).filter_by(member_id=actor.id, request_id=request_id).first()
         if existing:

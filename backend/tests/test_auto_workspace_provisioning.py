@@ -678,3 +678,121 @@ class AutoWorkspaceProvisioningTests(unittest.TestCase):
                     verify_db.close()
             finally:
                 engine.dispose()
+
+    def test_owner_and_member_task_creation_auto_registers_target_and_enables_provisioning(self):
+        # 1. オーナーによるタスク作成（作成時点ではターゲット未登録・スケジュール変更可能）と準備時の自動登録
+        owner_res = self.client.post(
+            f'/api/teams/{self.team.id}/tasks',
+            headers=self.headers('owner'),
+            json={'title': 'Owner Task', 'project_id': self.project.id, 'assignee_id': self.member.id},
+        )
+        self.assertEqual(owner_res.status_code, 200, owner_res.text)
+        owner_task_id = owner_res.json()['id']
+        self.assertIsNone(self.db.get(models.TaskSubmissionTarget, owner_task_id))
+
+        # 2. 一般メンバーによるタスク作成
+        member_res = self.client.post(
+            f'/api/teams/{self.team.id}/tasks',
+            headers=self.headers('member'),
+            json={'title': 'Member Task', 'project_id': self.project.id, 'assignee_id': self.member.id},
+        )
+        self.assertEqual(member_res.status_code, 200, member_res.text)
+        member_task_id = member_res.json()['id']
+        self.assertIsNone(self.db.get(models.TaskSubmissionTarget, member_task_id))
+
+        # 3. 一般メンバーが作成したタスクに対する自動配備導線（状態確認＋準備時にシステムが自動登録）
+        st_res = self.client.get(
+            f'/api/teams/{self.team.id}/projects/{self.project.id}/tasks/{member_task_id}/work-bases/environment',
+            headers=self.headers('member'),
+        )
+        self.assertEqual(st_res.status_code, 200, st_res.text)
+        self.assertEqual(st_res.json()['provisioning_state'], 'NOT_PROVISIONED')
+
+        env_res = self.client.post(
+            f'/api/teams/{self.team.id}/projects/{self.project.id}/tasks/{member_task_id}/work-bases/environment',
+            headers=self.headers('member'),
+            json={'request_id': str(uuid4())},
+        )
+        self.assertEqual(env_res.status_code, 200, env_res.text)
+        env_body = env_res.json()
+        self.assertEqual(env_body['state'], 'CONFIRMED')
+        self.assertEqual(env_body['provisioning_state'], 'READY')
+        self.assertTrue(env_body['auto_connect_ready'])
+
+        member_target = self.db.get(models.TaskSubmissionTarget, member_task_id)
+        self.assertIsNotNone(member_target)
+        self.assertEqual(member_target.folder_path, f'assignments/task-{member_task_id}')
+        self.assertEqual(member_target.registered_by, self.member.id)
+
+        # 4. オーナー作成タスクもメンバーがそのまま自動配備可能
+        owner_env = self.client.post(
+            f'/api/teams/{self.team.id}/projects/{self.project.id}/tasks/{owner_task_id}/work-bases/environment',
+            headers=self.headers('member'),
+            json={'request_id': str(uuid4())},
+        )
+        self.assertEqual(owner_env.status_code, 200, owner_env.text)
+        self.assertIsNotNone(self.db.get(models.TaskSubmissionTarget, owner_task_id))
+
+    def test_manual_target_api_rejects_member_and_system_target_enforces_scope_and_atomicity(self):
+        from unittest.mock import patch
+        from app.submission_scope import TargetConflict, TargetForbidden, TargetInvalid
+        from app.submission_targets import register_submission_target, register_system_submission_target
+
+        # 1. 一般メンバーによる手動ターゲット登録の拒否（オーナー権限制限の維持）
+        t_res = self.client.post(
+            f'/api/teams/{self.team.id}/tasks',
+            headers=self.headers('member'),
+            json={'title': 'Manual Target Check', 'project_id': self.project.id, 'assignee_id': self.member.id},
+        )
+        self.assertEqual(t_res.status_code, 200, t_res.text)
+        tid = t_res.json()['id']
+        with self.assertRaises(TargetForbidden):
+            register_submission_target(
+                self.db, self.member, team_id=self.team.id, project_id=self.project.id,
+                task_id=tid, student_id=self.member.id, folder_path='assignments/custom',
+            )
+
+        # 2. チーム外ユーザーによるタスク作成・ターゲット登録の拒否
+        out_task = self.client.post(
+            f'/api/teams/{self.team.id}/tasks',
+            headers=self.headers('outsider'),
+            json={'title': 'Outsider Task', 'project_id': self.project.id, 'assignee_id': self.member.id},
+        )
+        self.assertEqual(out_task.status_code, 403)
+        with self.assertRaises(TargetForbidden):
+            register_submission_target(
+                self.db, self.outsider, team_id=self.team.id, project_id=self.project.id,
+                task_id=tid, student_id=self.member.id, folder_path='assignments/outsider',
+            )
+        with self.assertRaises(TargetForbidden):
+            register_system_submission_target(
+                self.db, actor=self.outsider, team_id=self.team.id,
+                project_id=self.project.id, task_id=tid, student_id=self.member.id,
+            )
+
+        # 3. 他プロジェクト・他チームの不正な関連付けの拒否
+        other_proj = models.Project(name='Other Team Project', team_id=self.other_team.id, created_by=self.outsider.id)
+        self.db.add(other_proj)
+        self.db.commit()
+        cross_res = self.client.post(
+            f'/api/teams/{self.team.id}/tasks',
+            headers=self.headers('owner'),
+            json={'title': 'Cross Project', 'project_id': other_proj.id, 'assignee_id': self.member.id},
+        )
+        self.assertIn(cross_res.status_code, (400, 403, 404))
+        with self.assertRaises(TargetInvalid):
+            register_system_submission_target(
+                self.db, actor=self.owner, team_id=self.team.id,
+                project_id=other_proj.id, task_id=tid, student_id=self.member.id,
+            )
+
+        # 4. 登録競合・失敗時のトランザクション整合性（HTTP 500にせずロールバックし、operation/basisを残さない）
+        req_id = str(uuid4())
+        with patch('app.submission_targets.register_system_submission_target', side_effect=TargetConflict('conflict')):
+            conflict_res = self.client.post(
+                f'/api/teams/{self.team.id}/projects/{self.project.id}/tasks/{tid}/work-bases/environment',
+                headers=self.headers('member'),
+                json={'request_id': req_id},
+            )
+        self.assertEqual(conflict_res.status_code, 409, conflict_res.text)
+        self.assertIsNone(self.db.query(models.WorkEnvironmentOperation).filter_by(request_id=req_id).first())

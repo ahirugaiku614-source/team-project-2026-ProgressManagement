@@ -110,18 +110,6 @@ def create_task(
     db.add(new_task)
     db.commit()
     db.refresh(new_task)
-    if new_task.team_id is not None and new_task.project_id is not None and new_task.assignee_id is not None:
-        if db.get(models.TaskSubmissionTarget, new_task.id) is None:
-            from app.submission_targets import register_submission_target
-            register_submission_target(
-                db, user,
-                team_id=new_task.team_id,
-                project_id=new_task.project_id,
-                task_id=new_task.id,
-                student_id=new_task.assignee_id,
-                folder_path=f"assignments/task-{new_task.id}",
-            )
-            db.commit()
 
     return new_task
 
@@ -862,18 +850,6 @@ def create_team_task(
     db.add(new_task)
     db.commit()
     db.refresh(new_task)
-    if new_task.team_id is not None and new_task.project_id is not None and new_task.assignee_id is not None:
-        if db.get(models.TaskSubmissionTarget, new_task.id) is None:
-            from app.submission_targets import register_submission_target
-            register_submission_target(
-                db, user,
-                team_id=new_task.team_id,
-                project_id=new_task.project_id,
-                task_id=new_task.id,
-                student_id=new_task.assignee_id,
-                folder_path=f"assignments/task-{new_task.id}",
-            )
-            db.commit()
 
     return new_task
 

@@ -43,11 +43,8 @@ def _project_task(db, team_id, project_id, task_id, *, lock=False):
     return project, task
 
 
-def register_submission_target(db, actor, *, team_id, project_id, task_id, student_id, folder_path):
-    positive_id(team_id)
-    member = _member(db, actor, team_id)
-    if member.role != "owner":
-        raise TargetForbidden("Only the team owner can register submission targets")
+def _register_target_row(db, actor, *, team_id, project_id, task_id, student_id, folder_path):
+    """認可・検証済みの対象に対して提出ターゲットを重複・上書きなく登録する。"""
     folder = normalize_folder_path(folder_path)
     positive_id(student_id)
     _, task = _project_task(db, team_id, project_id, task_id, lock=True)
@@ -69,6 +66,31 @@ def register_submission_target(db, actor, *, team_id, project_id, task_id, stude
     db.add(row)
     db.flush()
     return row
+
+
+def register_submission_target(db, actor, *, team_id, project_id, task_id, student_id, folder_path):
+    positive_id(team_id)
+    member = _member(db, actor, team_id)
+    if member.role != "owner":
+        raise TargetForbidden("Only the team owner can register submission targets")
+    return _register_target_row(
+        db, actor, team_id=team_id, project_id=project_id,
+        task_id=task_id, student_id=student_id, folder_path=folder_path,
+    )
+
+
+def register_system_submission_target(db, *, actor, team_id, project_id, task_id, student_id):
+    """タスク作成処理から呼び出すシステム内部用の提出ターゲット自動登録。
+
+    既存のチーム所属・プロジェクト・タスク・担当者検証を通過した対象に限定し、
+    固定パス `assignments/task-{task_id}` のみを重複・上書き禁止で登録する。
+    """
+    positive_id(team_id)
+    _member(db, actor, team_id)
+    return _register_target_row(
+        db, actor, team_id=team_id, project_id=project_id,
+        task_id=task_id, student_id=student_id, folder_path=f"assignments/task-{task_id}",
+    )
 
 
 def resolve_submission_target(db, actor, *, team_id, project_id, task_id):

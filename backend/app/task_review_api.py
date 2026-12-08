@@ -481,7 +481,15 @@ def create_task_review_router(member_resolver):
         return basis_public(service.start(user, team_id, project_id, task_id))
 
     @router.get(root + '/current')
-    def current(team_id: int, project_id: int, task_id: int, user=Depends(member_resolver), service=Depends(get_task_review_service)):
+    def current(team_id: int, project_id: int, task_id: int, user=Depends(member_resolver),
+                runtime=Depends(get_work_environment)):
+        service = runtime.service
+        if (getattr(runtime.provisioner, 'enabled', False)
+                and service.db.get(models.TaskSubmissionTarget, task_id, populate_existing=True) is None):
+            require_lifecycle(service.db)
+            runtime._verify_unconfigured_target_access(service.db, user, team_id, project_id, task_id)
+            service.db.rollback()
+            return {'basis': None}
         scope(service, user, team_id, project_id, task_id, read_only=True)
         rows = service.db.query(models.WorkBasis).filter_by(member_id=user.id, team_id=team_id, project_id=project_id, task_id=task_id).order_by(models.WorkBasis.created_at.desc()).all()
         result = {'basis': basis_public(rows[0]) if rows else None}
