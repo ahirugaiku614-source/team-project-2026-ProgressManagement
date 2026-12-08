@@ -48,6 +48,17 @@ def fingerprint(request):
         ('issued_at','expires_at','nonce','authorization','operation')})).hexdigest()
 
 
+def validate_manifest(files):
+    if not isinstance(files,dict) or len(files)>1000:reject()
+    for path,entry in files.items():
+        try:valid_path(path)
+        except Exception:reject()
+        if (not isinstance(entry,(list,tuple)) or len(entry)!=2
+                or entry[0] not in ('100644','100755')
+                or not isinstance(entry[1],str) or not re.fullmatch('[0-9a-f]{64}',entry[1])):
+            reject()
+
+
 def validate(request,now):
     if not isinstance(request,dict) or set(request)!={'version','operation','target','basis_id','request_id',
             'base_commit','generation','files','proof','issued_at','expires_at','nonce','authorization'}:reject()
@@ -61,6 +72,8 @@ def validate(request,now):
     if request['operation']=='INITIALIZE':
         if request['proof'] is not None:reject()
         decode_snapshot(request['files'])
+    elif request['operation']=='UNCHANGED':
+        if request['files'] is not None:validate_manifest(request['files'])
     elif request['files'] is not None:reject()
 
 
@@ -99,42 +112,54 @@ class WorkspaceAuthorizationIssuer:
 
 
 class WorkspaceAuthorizationVerifier:
-    def __init__(self,key,target):self.key,self.target=key,target
+    def __init__(self,key,target,*,allowed_targets=None,dynamic_targets=False):
+        self.key=key;self.target=target;self.dynamic_targets=bool(dynamic_targets)
+        targets=list(allowed_targets) if allowed_targets is not None else [target]
+        if target not in targets:reject()
+        self.allowed_targets=frozenset(targets)
     def __call__(self,request):
         signature=request['authorization']
-        return (target_from(request['target'])==self.target and type(signature) is str
+        parsed=target_from(request['target'])
+        if not self.dynamic_targets and parsed not in self.allowed_targets:
+            return False
+        return (type(signature) is str
                 and hmac.compare_digest(signature,authorization_signature(self.key,request)))
 
 
 class WorkspaceRPCServer:
-    def __init__(self,keys,target,root,owner_uid,owner_gid,journal,authorize,*,runner=None,clock=time.time):
+    def __init__(self,keys,target,root,owner_uid,owner_gid,journal,authorize,*,runner=None,clock=time.time,allowed_targets=None,dynamic_targets=False):
         if not isinstance(authorize,WorkspaceAuthorizationVerifier) or authorize.target!=target:reject()
         if authorize.key in (keys.request_key,keys.response_key):reject()
-        self.keys,self.target,self.root,self.uid,self.gid=keys,target,root,owner_uid,owner_gid
-        self.journal,self.authorize=journal,authorize
+        if bool(dynamic_targets) and not authorize.dynamic_targets:reject()
+        targets=frozenset(allowed_targets) if allowed_targets is not None else frozenset({target})
+        if target not in targets or (not dynamic_targets and not targets.issubset(authorize.allowed_targets)):reject()
+        self.keys,self.target,self.allowed_targets,self.root,self.uid,self.gid=keys,target,targets,root,owner_uid,owner_gid
+        self.journal,self.authorize,self.dynamic_targets=journal,authorize,bool(dynamic_targets)
         self.runner=runner or ManagedProcess(enabled=True,timeout=7)
         self.clock=clock
 
     def run(self,request,action,proof=None):
+        req_target=target_from(request['target'])
         job={'action':action,'root':self.root,'owner_uid':self.uid,'owner_gid':self.gid,
-             'target':asdict(self.target),'parent_pid':os.getpid(),'basis_id':request['basis_id'],
-             'base_commit':request['base_commit'],'files':request['files'] if action=='INITIALIZE' else None,'proof':proof}
+             'target':asdict(req_target),'parent_pid':os.getpid(),'basis_id':request['basis_id'],
+             'base_commit':request['base_commit'],'files':request['files'] if action in ('INITIALIZE','UNCHANGED') else None,'proof':proof}
         return self.runner.run(job)
 
     def check_proof(self,request,proof):
         try:
+            req_target=target_from(request['target'])
             parsed=WorkspaceInitialization(**{**proof,'target':target_from(proof['target'])})
             uuid_text(parsed.workspace_id)
             if type(parsed.source_generation) is not int:reject()
             if (parsed.basis_id,parsed.target,parsed.base_commit,parsed.source_generation)!=(
-                    request['basis_id'],self.target,request['base_commit'],request['generation']):reject()
+                    request['basis_id'],req_target,request['base_commit'],request['generation']):reject()
         except Exception:reject()
         return parsed
 
     def handle(self,frame):
         request=unpack(frame,self.keys.request_key,REQUEST_DOMAIN,MAX_FRAME)
         validate(request,int(self.clock()))
-        if target_from(request['target'])!=self.target or self.authorize(request) is not True:reject()
+        if (not self.dynamic_targets and target_from(request['target']) not in self.allowed_targets) or self.authorize(request) is not True:reject()
         action=request['operation'];row=self.journal.lookup(request['basis_id'])
         if action=='INITIALIZE':
             identity=fingerprint(request)
@@ -170,13 +195,13 @@ class WorkspaceRPCServer:
 
 class RemoteWorkspaces:
     """署名・現在のDB認可・固定UDSを接続する管理側アダプター。自動再送しない。"""
-    def __init__(self,keys,transport,issuer,*,member_id,project_id,collection_verifier=None,clock=time.time):
+    def __init__(self,keys,transport,issuer,*,member_id,project_id,collection_verifier=None,clock=time.time,dynamic_targets=False):
         self.keys,self.transport,self.issuer=keys,transport,issuer
-        self.member_id,self.project_id=member_id,project_id
+        self.member_id,self.project_id,self.dynamic_targets=member_id,project_id,bool(dynamic_targets)
         self.collection_verifier,self.clock=collection_verifier,clock
 
     def call(self,target,base,basis,operation,request_id,files=None,proof=None):
-        if target.student_id!=self.member_id or target.project_id!=self.project_id:reject()
+        if target.student_id!=self.member_id or (not self.dynamic_targets and target.project_id!=self.project_id):reject()
         now=int(self.clock())
         request={'version':1,'operation':operation,'target':asdict(target),'basis_id':basis,
             'request_id':request_id,'base_commit':base,'generation':1,'files':files,'proof':proof,
@@ -203,11 +228,11 @@ class RemoteWorkspaces:
     def verify_collection(self,basis,row):
         return self.collection_verifier is not None and self.collection_verifier(basis,row) is True
 
-    def unchanged(self,basis):
+    def unchanged(self,basis,*,expected_files=None):
         from app.submission_scope import SubmissionTarget
         target=SubmissionTarget(basis.team_id,basis.project_id,basis.task_id,basis.member_id,basis.folder_path)
         proof=WorkspaceInitialization(basis.id,target,basis.base_commit,basis.workspace_id,basis.source_generation)
-        result=self.call(target,basis.base_commit,basis.id,'UNCHANGED',basis.id,proof=asdict(proof))
+        result=self.call(target,basis.base_commit,basis.id,'UNCHANGED',basis.id,files=expected_files,proof=asdict(proof))
         return result.get('state')=='COMPLETE' and result.get('unchanged') is True
 
     def lookup_operation(self,operation,target):

@@ -40,7 +40,13 @@ class MigrationAndConcurrencyTests(unittest.TestCase):
             added.update(re.findall(r'CREATE TABLE\s+(\w+)', script.read_text(encoding='utf-8'), re.I))
         with self.engine.begin() as db:
             db.execute(text('SET LOCAL search_path TO ' + self.schema))
-            models.Base.metadata.create_all(db, tables=[t for t in models.Base.metadata.sorted_tables if t.name not in added])
+            models.Base.metadata.create_all(
+                db,
+                tables=[
+                    t for t in models.Base.metadata.sorted_tables
+                    if t.name not in added and t.name != 'work_workspace_provisionings'
+                ],
+            )
             db.execute(text("INSERT INTO users(id,firebase_uid,email,name) VALUES(1,'synthetic-stage10b','member@example.invalid','synthetic')"))
         # SQL自身のBEGIN/COMMITを維持する。search_pathはこの専用接続だけに固定。
         raw = self.engine.raw_connection()

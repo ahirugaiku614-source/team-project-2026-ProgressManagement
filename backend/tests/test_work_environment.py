@@ -279,3 +279,134 @@ class PreviewDiffTests(unittest.TestCase):
         from app.review_git import MAX_PATCH_BYTES
         result=preview_diff({}, {'task/a':('100644',b'x'*(MAX_PATCH_BYTES+10))},[{'path':'task/a','change':'ADDED'}])
         self.assertTrue(result['truncated']);self.assertLessEqual(len(result['files'][0]['patch'].encode()),MAX_PATCH_BYTES)
+
+
+class IntegratedUnchangedTests(EnvironmentTests):
+    def _setup_manifest_adapter(self, initial_files):
+        import hashlib
+        self.initial_manifest = {p: [m, hashlib.sha256(b).hexdigest()] for p, (m, b) in initial_files.items()}
+        self.live_manifest = dict(self.initial_manifest)
+        def unchanged(basis, *, expected_files=None):
+            if self.live_manifest == self.initial_manifest:
+                return True
+            return expected_files is not None and self.live_manifest == expected_files
+        self.workspaces.unchanged = unchanged
+
+    def _create_integrated_submission(self, b, sub_files, *, integrated=True, member=None, generation=None):
+        import hashlib
+        from datetime import datetime
+        sub_actor = member or self.member
+        sid = self.open_session(b)
+        tree = self.git.tree({k: v for k, v in sub_files.items()})
+        commit_id = self.git.run('commit-tree', tree, '-p', b.base_commit, data=b'test submission\n').decode().strip()
+        sub_id = str(uuid4())
+        self.git.run('update-ref', 'refs/task-submissions/' + sub_id, commit_id, '0' * 40)
+        permit_id = str(uuid4())
+        self.db.add(models.SubmissionPermit(
+            id=permit_id, token_digest=hashlib.sha256(sub_id.encode()).hexdigest(),
+            student_id=sub_actor.id, team_id=self.team.id, project_id=self.project.id, task_id=self.task.id,
+            editing_session_id=sid, folder_path=b.folder_path, purpose='TASK_SUBMISSION',
+            created_at=datetime.utcnow(), expires_at=datetime(2090, 1, 1), consumed_at=datetime.utcnow(),
+        ))
+        self.db.add(models.TaskSubmission(
+            id=sub_id, student_id=sub_actor.id, team_id=self.team.id, project_id=self.project.id, task_id=self.task.id,
+            request_id=str(uuid4()), editing_session_id=sid, permit_id=permit_id,
+            permit_digest=hashlib.sha256(sub_id.encode()).hexdigest(), folder_path=b.folder_path,
+            state='SUBMITTED', git_ref='refs/task-submissions/' + sub_id, commit_id=commit_id,
+            file_count=len(sub_files), total_bytes=sum(len(v[1]) for v in sub_files.values()),
+            created_at=datetime.utcnow(), submitted_at=datetime.utcnow(),
+        ))
+        self.db.add(models.WorkCaptureBinding(
+            submission_id=sub_id, basis_id=b.id, workspace_id=b.workspace_id,
+            source_generation=generation if generation is not None else b.source_generation,
+            editing_session_id=sid,
+        ))
+        now = datetime.utcnow()
+        cr = models.ChangeRequest(
+            project_id=self.project.id, submitted_by=sub_actor.id, request_key=str(uuid4()), title='sub', description='d',
+            git_ref='refs/task-submissions/' + sub_id, base_commit=b.base_commit, snapshot_commit=commit_id, state='OPEN',
+        )
+        self.db.add(cr); self.db.flush()
+        self.db.add(models.TaskReviewConversion(
+            submission_id=sub_id, basis_id=b.id, input_digest='0' * 64, recipe='{}',
+            state='READY', generated_commit=commit_id, change_request_id=cr.id,
+        ))
+        if integrated:
+            self.db.add(models.ChangeRequestIntegration(
+                change_request_id=cr.id, project_id=self.project.id, operation_id=str(uuid4()),
+                integrated_by=self.owner.id, status='COMPLETED', prepared_at=now, integrated_at=now,
+                main_before=b.base_commit, main_after=commit_id,
+            ))
+        self.db.commit()
+        expected = {
+            p: [m, hashlib.sha256(self.git.blob(oid)).hexdigest()]
+            for p, (m, oid) in self.git.entries(b.base_commit).items()
+            if not p.startswith(b.folder_path + '/')
+        }
+        expected.update({p: [m, hashlib.sha256(body).hexdigest()] for p, (m, body) in sub_files.items()})
+        return sid, expected
+
+    def test_initial_state_allows_update(self):
+        b = self.start(); sid = self.open_session(b)
+        self._setup_manifest_adapter({'assignments/task-1/main.txt': ('100644', b'init\n')})
+        r = self.request('POST', '/environment', {'request_id': str(uuid4()), 'previous_basis_id': b.id, 'session_id': sid})
+        self.assertEqual(r.status_code, 200)
+
+    def test_integrated_exact_match_allows_update(self):
+        b = self.start()
+        self._setup_manifest_adapter({'assignments/task-1/main.txt': ('100644', b'init\n')})
+        sid, sub_manifest = self._create_integrated_submission(b, {'assignments/task-1/main.txt': ('100644', b'edited\n')}, integrated=True)
+        self.live_manifest = dict(sub_manifest)
+        r = self.request('POST', '/environment', {'request_id': str(uuid4()), 'previous_basis_id': b.id, 'session_id': sid})
+        self.assertEqual(r.status_code, 200)
+
+    def test_post_integration_edit_is_refused(self):
+        import hashlib
+        b = self.start()
+        self._setup_manifest_adapter({'assignments/task-1/main.txt': ('100644', b'init\n')})
+        sid, _ = self._create_integrated_submission(b, {'assignments/task-1/main.txt': ('100644', b'edited\n')}, integrated=True)
+        self.live_manifest = {'assignments/task-1/main.txt': ['100644', hashlib.sha256(b'extra-edit\n').hexdigest()]}
+        r = self.request('POST', '/environment', {'request_id': str(uuid4()), 'previous_basis_id': b.id, 'session_id': sid})
+        self.assertEqual(r.status_code, 409)
+        self.assertEqual(r.json()['detail']['code'], 'UNSUBMITTED_CHANGES')
+
+    def test_added_or_deleted_file_is_refused(self):
+        import hashlib
+        b = self.start()
+        self._setup_manifest_adapter({'assignments/task-1/main.txt': ('100644', b'init\n')})
+        sid, sub_manifest = self._create_integrated_submission(b, {'assignments/task-1/main.txt': ('100644', b'edited\n')}, integrated=True)
+        self.live_manifest = {**sub_manifest, 'assignments/task-1/extra.txt': ['100644', hashlib.sha256(b'new\n').hexdigest()]}
+        r_add = self.request('POST', '/environment', {'request_id': str(uuid4()), 'previous_basis_id': b.id, 'session_id': sid})
+        self.assertEqual(r_add.json()['detail']['code'], 'UNSUBMITTED_CHANGES')
+        self.live_manifest = {}
+        r_del = self.request('POST', '/environment', {'request_id': str(uuid4()), 'previous_basis_id': b.id, 'session_id': sid})
+        self.assertEqual(r_del.json()['detail']['code'], 'UNSUBMITTED_CHANGES')
+
+    def test_unintegrated_submission_is_refused(self):
+        b = self.start()
+        self._setup_manifest_adapter({'assignments/task-1/main.txt': ('100644', b'init\n')})
+        sid, sub_manifest = self._create_integrated_submission(b, {'assignments/task-1/main.txt': ('100644', b'edited\n')}, integrated=False)
+        self.live_manifest = dict(sub_manifest)
+        r = self.request('POST', '/environment', {'request_id': str(uuid4()), 'previous_basis_id': b.id, 'session_id': sid})
+        self.assertEqual(r.status_code, 409)
+        self.assertEqual(r.json()['detail']['code'], 'UNSUBMITTED_CHANGES')
+
+    def test_wrong_user_or_wrong_generation_is_refused(self):
+        b = self.start()
+        self._setup_manifest_adapter({'assignments/task-1/main.txt': ('100644', b'init\n')})
+        sid, sub_manifest = self._create_integrated_submission(
+            b, {'assignments/task-1/main.txt': ('100644', b'edited\n')},
+            integrated=True, member=self.owner, generation=99,
+        )
+        self.live_manifest = dict(sub_manifest)
+        r = self.request('POST', '/environment', {'request_id': str(uuid4()), 'previous_basis_id': b.id, 'session_id': sid})
+        self.assertEqual(r.status_code, 409)
+        self.assertEqual(r.json()['detail']['code'], 'UNSUBMITTED_CHANGES')
+
+    def test_validate_manifest_rejects_arbitrary_hashes(self):
+        from app.workspace_rpc import validate_manifest
+        from app.submission_provider import ProviderUnavailable
+        with self.assertRaises(ProviderUnavailable):
+            validate_manifest({'assignments/task-1/main.txt': ['100644', 'not-a-sha256']})
+        with self.assertRaises(ProviderUnavailable):
+            validate_manifest({'../escape': ['100644', 'a' * 64]})

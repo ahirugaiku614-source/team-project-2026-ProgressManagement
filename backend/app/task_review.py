@@ -144,6 +144,7 @@ def merge_task(base,captured,folder,deletions):
 class TaskReviewService:
     def __init__(self,db,storage=None,*,workspaces=None,session_factory=None):
         self.db=db
+        self.storage=storage
         self.workspaces=workspaces if workspaces is not None else DeniedWorkspaces()
         self.session_factory=session_factory or (lambda p:TaskReviewGit(storage).session(p))
 

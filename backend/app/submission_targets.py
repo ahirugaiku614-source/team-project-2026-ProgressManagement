@@ -31,26 +31,28 @@ def _member(db, actor, team_id):
     return member
 
 
-def _project_task(db, team_id, project_id, task_id, *, lock=False):
+def _project_task(db, team_id, project_id, task_id, *, lock=False, require_task_project=False):
     for value in (team_id, project_id, task_id):
         positive_id(value)
     query = db.query(models.Project).filter_by(id=project_id, team_id=team_id).populate_existing()
     # 対応登録の重複/包含パス検査をProject単位で直列化する（本番PostgreSQL）。
     project = (query.with_for_update() if lock else query).first()
     task = db.query(models.Task).filter_by(id=task_id, team_id=team_id).populate_existing().first()
-    if project is None or task is None or (task.project_id is not None and task.project_id != project_id):
+    mismatch = (
+        task.project_id != project_id
+        if require_task_project
+        else (task.project_id is not None and task.project_id != project_id)
+    ) if task is not None else True
+    if project is None or task is None or mismatch:
         raise TargetInvalid("Task/project/team does not match")
     return project, task
 
 
-def register_submission_target(db, actor, *, team_id, project_id, task_id, student_id, folder_path):
-    positive_id(team_id)
-    member = _member(db, actor, team_id)
-    if member.role != "owner":
-        raise TargetForbidden("Only the team owner can register submission targets")
+def _register_target_row(db, actor, *, team_id, project_id, task_id, student_id, folder_path, require_task_project=False):
+    """認可・検証済みの対象に対して提出ターゲットを重複・上書きなく登録する。"""
     folder = normalize_folder_path(folder_path)
     positive_id(student_id)
-    _, task = _project_task(db, team_id, project_id, task_id, lock=True)
+    _, task = _project_task(db, team_id, project_id, task_id, lock=True, require_task_project=require_task_project)
     if task.assignee_id != student_id or db.query(models.TeamMember).filter_by(
         team_id=team_id, user_id=student_id,
     ).first() is None:
@@ -69,6 +71,32 @@ def register_submission_target(db, actor, *, team_id, project_id, task_id, stude
     db.add(row)
     db.flush()
     return row
+
+
+def register_submission_target(db, actor, *, team_id, project_id, task_id, student_id, folder_path):
+    positive_id(team_id)
+    member = _member(db, actor, team_id)
+    if member.role != "owner":
+        raise TargetForbidden("Only the team owner can register submission targets")
+    return _register_target_row(
+        db, actor, team_id=team_id, project_id=project_id,
+        task_id=task_id, student_id=student_id, folder_path=folder_path,
+    )
+
+
+def register_system_submission_target(db, *, actor, team_id, project_id, task_id, student_id):
+    """タスク作成処理から呼び出すシステム内部用の提出ターゲット自動登録。
+
+    既存のチーム所属・プロジェクト・タスク・担当者検証を通過した対象に限定し、
+    固定パス `assignments/task-{task_id}` のみを重複・上書き禁止で登録する。
+    """
+    positive_id(team_id)
+    _member(db, actor, team_id)
+    return _register_target_row(
+        db, actor, team_id=team_id, project_id=project_id,
+        task_id=task_id, student_id=student_id, folder_path=f"assignments/task-{task_id}",
+        require_task_project=True,
+    )
 
 
 def resolve_submission_target(db, actor, *, team_id, project_id, task_id):

@@ -471,6 +471,34 @@ class WorkWorkspaceRevision(Base):
     generation = Column(Integer, nullable=False)
 
 
+class WorkWorkspaceProvisioning(Base):
+    """自動配備された作業環境（code-server・collector・ルーティング）の管理台帳。"""
+    __tablename__ = 'work_workspace_provisionings'
+    __table_args__ = (
+        CheckConstraint("state IN ('PROVISIONING', 'READY', 'FAILED', 'RETIRED')",
+                        name='ck_workspace_provisioning_state'),
+        CheckConstraint('source_generation > 0', name='ck_workspace_provisioning_generation'),
+        {'info': {'requires_explicit_migration': True}},
+    )
+    workspace_id = Column(String(36), primary_key=True)
+    basis_id = Column(String(36), ForeignKey('work_bases.id', ondelete='RESTRICT'), nullable=False, unique=True)
+    member_id = Column(Integer, ForeignKey('users.id', ondelete='RESTRICT'), nullable=False)
+    team_id = Column(Integer, nullable=False)
+    project_id = Column(Integer, nullable=False)
+    task_id = Column(Integer, nullable=False)
+    source_generation = Column(Integer, nullable=False)
+    state = Column(String(24), nullable=False)
+    editor_route_path = Column(String(128), nullable=True)
+    editor_upstream = Column(String(256), nullable=True)
+    collector_endpoint = Column(String(256), nullable=True)
+    container_name = Column(String(128), nullable=True)
+    failure_code = Column(String(64), nullable=True)
+    created_at = Column(DateTime, nullable=False)
+    updated_at = Column(DateTime, nullable=False)
+    ready_at = Column(DateTime, nullable=True)
+    retired_at = Column(DateTime, nullable=True)
+
+
 class WorkCollectionDiagnostic(Base):
     """収集失敗の固定コードだけを保持する。内部例外の文字列は保存しない。"""
     __tablename__ = 'work_collection_diagnostics'

@@ -355,3 +355,243 @@ class SyntheticLoginGateContractTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(calls[-1],503)
         self.assertIn(1008,client.closed)
         self.assertLessEqual(client.closed_at-revoked_at[0],3.0)
+
+
+class KeepAliveAndPoolTests(unittest.TestCase):
+    def test_fixed_lease_check_reuses_keepalive_and_recovers_idle_eof(self):
+        import http.server
+        import socketserver
+        import threading
+
+        accepted = []
+        mode = ['ok']
+
+        class Handler(http.server.BaseHTTPRequestHandler):
+            protocol_version = 'HTTP/1.1'
+            def log_message(self, *args): pass
+            def do_GET(self):
+                if mode[0] == 'drop_once':
+                    mode[0] = 'ok'
+                    self.close_connection = True
+                    try:
+                        import socket
+                        self.connection.shutdown(socket.SHUT_RDWR)
+                    except OSError:
+                        pass
+                    self.connection.close()
+                    return
+                if mode[0] == 'redirect':
+                    self.send_response(302)
+                    self.send_header('Location', 'http://127.0.0.1/')
+                    self.send_header('Content-Length', '0')
+                    self.end_headers()
+                    return
+                self.send_response(204)
+                self.send_header('Content-Length', '0')
+                self.end_headers()
+
+        class TrackingServer(socketserver.ThreadingMixIn, http.server.HTTPServer):
+            daemon_threads = True
+            def get_request(self):
+                sock, addr = super().get_request()
+                accepted.append(addr)
+                return sock, addr
+
+        srv = TrackingServer(('127.0.0.1', 0), Handler)
+        t = threading.Thread(target=srv.serve_forever, daemon=True)
+        t.start()
+        try:
+            check = FixedLeaseCheck(f'http://127.0.0.1:{srv.server_port}')
+            try:
+                cookie = 'work_editor_' + WORKSPACE + '=' + 'x' * 43
+                self.assertTrue(check(WORKSPACE, cookie))
+                self.assertTrue(check(WORKSPACE, cookie))
+                # Keep-alive reuses the same TCP connection across checks.
+                self.assertEqual(len(accepted), 1)
+                # Idle keep-alive EOF triggers one clean reconnect within 0.7s budget.
+                mode[0] = 'drop_once'
+                self.assertTrue(check(WORKSPACE, cookie))
+                self.assertEqual(len(accepted), 2)
+                # Redirects are strictly rejected without following Location.
+                mode[0] = 'redirect'
+                self.assertFalse(check(WORKSPACE, cookie))
+            finally:
+                check.close()
+        finally:
+            srv.shutdown()
+            srv.server_close()
+
+    def test_create_app_engine_sizes_postgres_pool_without_breaking_sqlite(self):
+        from app.db.database import _create_app_engine
+        from sqlalchemy.engine import URL
+
+        sqlite_engine = _create_app_engine('sqlite:///:memory:')
+        self.assertEqual(sqlite_engine.dialect.name, 'sqlite')
+        sqlite_engine.dispose()
+
+        pg_url = URL.create('postgresql+psycopg2', username='u', password='p', host='127.0.0.1', port=5432, database='d')
+        pg_engine = _create_app_engine(pg_url)
+        try:
+            self.assertEqual(pg_engine.pool.size(), 20)
+            self.assertEqual(pg_engine.pool._max_overflow, 20)
+            self.assertEqual(pg_engine.pool._recycle, 1800)
+        finally:
+            pg_engine.dispose()
+
+
+class AuthRequestAndPriorityTests(SyntheticLoginGateContractTests):
+    """auth_request時の401/403/503区別と直接APIの503契約、優先ゲート、PREPARE安全性を検証する。"""
+
+    def test_auth_request_distinguishes_auth_authz_and_service_outage(self):
+        name = 'work_editor_' + self.basis.workspace_id
+        headers = {'Cookie': name + '=' + self.cookie_token}
+        auth_headers = {**headers, 'X-Editor-Auth-Request': '1'}
+
+        # 正常時はどちらも204
+        self.assertEqual(self.client.get('/api/editor-gateway/' + self.basis.workspace_id, headers=headers).status_code, 204)
+        self.assertEqual(self.client.get('/api/editor-gateway/' + self.basis.workspace_id, headers=auth_headers).status_code, 204)
+
+        # サービス障害（editor_gateway=False）はauth_requestでも503を維持（401へ変換しない）
+        disabled_runtime = WorkEnvironment(self.service, self.sessions, editor_gateway=False)
+        self.main.app.dependency_overrides[get_gateway_environment] = lambda: disabled_runtime
+        self.assertEqual(self.client.get('/api/editor-gateway/' + self.basis.workspace_id, headers=auth_headers).status_code, 503)
+        self.main.app.dependency_overrides[get_gateway_environment] = lambda: self.runtime
+
+        # 作業基準失効（権限拒否）: 直接APIは503契約維持、auth_requestは403
+        self.basis.state = 'REVOKED'
+        self.db.commit()
+        self.assertEqual(self.client.get('/api/editor-gateway/' + self.basis.workspace_id, headers=headers).status_code, 503)
+        self.assertEqual(self.client.get('/api/editor-gateway/' + self.basis.workspace_id, headers=auth_headers).status_code, 403)
+        self.basis.state = 'ACTIVE'
+        self.db.commit()
+
+        # 編集セッション失効（認証失効）: 直接APIは503契約維持、auth_requestは401
+        sess = self.db.get(models.WorkEditingSession, self.session_id)
+        sess.revoked_at = datetime.utcnow()
+        self.db.commit()
+        self.assertEqual(self.client.get('/api/editor-gateway/' + self.basis.workspace_id, headers=headers).status_code, 503)
+        self.assertEqual(self.client.get('/api/editor-gateway/' + self.basis.workspace_id, headers=auth_headers).status_code, 401)
+        sess.revoked_at = None
+        self.db.commit()
+
+        # 合成ログアウト（認証失効）: 直接APIは503契約維持、auth_requestは401
+        self.auth.revoke(self.login_token)
+        self.assertEqual(self.client.get('/api/editor-gateway/' + self.basis.workspace_id, headers=headers).status_code, 503)
+        self.assertEqual(self.client.get('/api/editor-gateway/' + self.basis.workspace_id, headers=auth_headers).status_code, 401)
+
+    def test_synthetic_auth_ledger_corruption_returns_503_not_401(self):
+        name = 'work_editor_' + self.basis.workspace_id
+        auth_headers = {'Cookie': name + '=' + self.cookie_token, 'X-Editor-Auth-Request': '1'}
+        # 台帳ファイル破損時は失効確定(401)にせず503(サービス障害)でfail-closedする
+        self.auth.path.write_bytes(b'corrupted-ledger')
+        self.assertEqual(self.client.get('/api/editor-gateway/' + self.basis.workspace_id, headers=auth_headers).status_code, 503)
+
+    async def test_priority_async_gate_serves_lease_probe_ahead_of_queued_assets(self):
+        from app.task_review_api import _PriorityAsyncGate
+        gate = _PriorityAsyncGate(max_active=2, max_low=1)
+        order = []
+        low_entered = asyncio.Event()
+        release_low = asyncio.Event()
+
+        async def low_worker(label):
+            async with gate.slot(1):
+                order.append(label)
+                if label == 'low1':
+                    low_entered.set()
+                    await release_low.wait()
+
+        async def high_worker():
+            async with gate.slot(0):
+                order.append('probe')
+
+        t1 = asyncio.create_task(low_worker('low1'))
+        await asyncio.wait_for(low_entered.wait(), 1.0)
+        t2 = asyncio.create_task(low_worker('low2'))
+        await asyncio.sleep(0.01)
+        t3 = asyncio.create_task(high_worker())
+        await asyncio.sleep(0.01)
+        # priority=0のprobeはlow1実行中でもmax_active=2の空き枠で先行できる
+        await asyncio.wait_for(t3, 1.0)
+        release_low.set()
+        await asyncio.wait_for(asyncio.gather(t1, t2), 1.0)
+        self.assertEqual(order, ['low1', 'probe', 'low2'])
+
+    def test_prepared_handles_reconnect_non_idle_tx_and_missing_statement(self):
+        from sqlalchemy import text
+        from sqlalchemy.exc import DBAPIError
+        from app.db.prepared import ensure_prepared, execute_prepared, _PREPARED_BY_CONN
+
+        class FakeInfo:
+            def __init__(self, status=0):
+                self.transaction_status = status
+
+        class FakeCursor:
+            def __init__(self, driver):
+                self.driver = driver
+            def execute(self, sql):
+                self.driver.executed.append(sql)
+                self.driver.prepared_names.add(sql.split()[1])
+            def close(self):
+                pass
+
+        class FakeDriver:
+            def __init__(self, status=0):
+                self.autocommit = False
+                self.info = FakeInfo(status)
+                self.executed = []
+                self.prepared_names = set()
+            def cursor(self):
+                return FakeCursor(self)
+
+        class FakeDB:
+            def __init__(self, driver, execute_side_effect=None):
+                self._driver = driver
+                self._bind = type('B', (), {'dialect': type('D', (), {'name': 'postgresql'})()})()
+                self.rolled_back = 0
+                self.executed = []
+                self._side_effect = execute_side_effect
+            def get_bind(self):
+                return self._bind
+            def connection(self):
+                return type('C', (), {'connection': type('F', (), {'driver_connection': self._driver})()})()
+            def rollback(self):
+                self.rolled_back += 1
+            def execute(self, sql, params):
+                self.executed.append((sql.text, params))
+                if self._side_effect is not None:
+                    return self._side_effect(sql.text, params)
+                return 'OK'
+
+        sa_sql = text('SELECT :x AS v')
+        spec = (('p_test', 'text', sa_sql, ('x',)),)
+
+        # 外部トランザクション中(tx_status != 0)はautocommitを切り替えず安全にスキップする
+        busy_driver = FakeDriver(status=2)
+        busy_db = FakeDB(busy_driver)
+        ensure_prepared(busy_db, spec)
+        self.assertEqual(busy_driver.executed, [])
+        self.assertEqual(execute_prepared(busy_db, 'p_test', sa_sql, {'x': 1}, ('x',)), 'OK')
+        self.assertEqual(busy_db.executed[0][0], 'SELECT :x AS v')
+
+        # 接続再生成時は新しいdriverに対してPREPAREされる
+        d1 = FakeDriver(status=0)
+        db1 = FakeDB(d1)
+        ensure_prepared(db1, spec)
+        self.assertIn('p_test', d1.prepared_names)
+        d2 = FakeDriver(status=0)
+        db2 = FakeDB(d2)
+        ensure_prepared(db2, spec)
+        self.assertIn('p_test', d2.prepared_names)
+
+        # 26000 (DEALLOCATE等) 発生時はキャッシュを破棄し、fallback_on_missing=Trueで再実行する
+        def fail_execute_once(sql_text, params):
+            if sql_text.startswith('EXECUTE '):
+                orig = type('PgErr', (Exception,), {'pgcode': '26000'})()
+                raise DBAPIError('EXECUTE p_test', {}, orig)
+            return 'FALLBACK_OK'
+
+        db_missing = FakeDB(d1, execute_side_effect=fail_execute_once)
+        res = execute_prepared(db_missing, 'p_test', sa_sql, {'x': 1}, ('x',), fallback_on_missing=True)
+        self.assertEqual(res, 'FALLBACK_OK')
+        self.assertEqual(db_missing.rolled_back, 1)
+        self.assertNotIn('p_test', _PREPARED_BY_CONN.get(d1, set()))

@@ -21,6 +21,8 @@ http {
     location / { try_files $uri $uri/ /stage10d-native.html; }
     location /api/ {
       proxy_pass http://backend:8000;
+      proxy_set_header X-Editor-Lease-Probe "";
+      proxy_set_header X-Editor-Auth-Request "";
       proxy_set_header Host $host;
       proxy_set_header X-Forwarded-Proto https;
     }

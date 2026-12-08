@@ -30,7 +30,10 @@ class ScheduleMigrationTests(unittest.TestCase):
             db.execute(text("CREATE SCHEMA " + self.schema))
         self.addCleanup(self.drop_own_schema)
 
-        scripts = sorted((Path(__file__).parents[1] / "migrations").glob("*.sql"))
+        scripts = [
+            p for p in sorted((Path(__file__).parents[1] / "migrations").glob("*.sql"))
+            if int(p.name[:3]) <= 13
+        ]
         self.assertEqual([int(p.name[:3]) for p in scripts], list(range(1, 14)))
         self.scripts = scripts
 

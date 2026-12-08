@@ -6,15 +6,20 @@
 """
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
+import hashlib
 import logging
 import time
 from uuid import uuid4
 
 from app import models
-from app.submissions import lock_target
+from app.submissions import lock_target, lock_target_readonly
 from app.submission_scope import SubmissionTarget
 from app.submission_authorization import VerifiedSession
-from app.submission_provider import ProviderUnavailable
+from app.submission_provider import (
+    EditorAuthenticationDenied,
+    EditorAuthorizationDenied,
+    ProviderUnavailable,
+)
 from app.task_review import TaskReviewError
 from sqlalchemy.exc import IntegrityError
 
@@ -38,6 +43,33 @@ class EditorAttestation:
     exclusive_editor: bool
 
 
+from types import SimpleNamespace
+from sqlalchemy import text
+
+_POSTGRES_REFRESH_SESSION_SQL = text("""
+SELECT s.id AS session_id,
+       s.basis_id AS session_basis_id,
+       s.member_id AS session_member_id,
+       s.capture_policy AS session_capture_policy,
+       s.revoked_at AS session_revoked_at,
+       s.expires_at AS session_expires_at,
+       b.id AS basis_id,
+       b.state AS basis_state,
+       b.member_id AS basis_member_id,
+       b.workspace_id AS basis_workspace_id,
+       b.source_generation AS basis_source_generation,
+       b.folder_path AS basis_folder_path,
+       r.generation AS revision_generation
+FROM work_editing_sessions AS s
+LEFT JOIN work_bases AS b ON s.basis_id = b.id
+LEFT JOIN work_workspace_revisions AS r ON r.workspace_id = b.workspace_id
+WHERE s.id = :session_id
+""")
+
+
+_UNSET = object()
+
+
 class EditingSessions:
     capture_policy = 'EDITOR_SAVED_V1'
     def __init__(self, db, authority=None, clock=time.time):
@@ -48,15 +80,17 @@ class EditingSessions:
         # 管理側が共有ロック関数を設定し、本人・現在認可の検査内容は変えない。
         self.target_locker = lock_target
 
-    def verify(self, target, session_id, generation):
-        row, basis = self.identity(target, session_id, generation)
+    def verify(self, target, session_id, generation, *, prelocked_target=None):
+        row, basis = self.identity(target, session_id, generation, prelocked_target=prelocked_target)
         return self._verify_records(target, row, basis, generation)
 
-    def verify_workspace(self, workspace_id, session_id, *, records=None):
+    def verify_workspace(self, workspace_id, session_id, *, records=None, prelocked_target=None, preloaded_revision=_UNSET):
         target, row, basis = (
             self.identity_for_workspace(workspace_id, session_id)
             if records is None else
-            self._identity_for_workspace_records(workspace_id, session_id, records)
+            self._identity_for_workspace_records(
+                workspace_id, session_id, records, prelocked_target=prelocked_target,
+                preloaded_revision=preloaded_revision)
         )
         return self._verify_records(target, row, basis, basis.source_generation)
 
@@ -77,10 +111,10 @@ class EditingSessions:
         return VerifiedSession(target, row.id, generation, min(proof.expires_at,
             int(row.expires_at.replace(tzinfo=timezone.utc).timestamp())), proof.saved)
 
-    def identity(self, target, session_id, generation):
+    def identity(self, target, session_id, generation, *, prelocked_target=None):
         """両方式で同じ本人・対象・世代・期限・失効を確認する。dirtyとは別の契約。"""
         row, basis = self._identity_records(session_id)
-        return self._validate_identity(target, row, basis, generation)
+        return self._validate_identity(target, row, basis, generation, prelocked_target=prelocked_target)
 
     def identity_for_workspace(self, workspace_id, session_id):
         records = (self.db.query(models.WorkEditingSession, models.WorkBasis, models.User)
@@ -90,25 +124,27 @@ class EditingSessions:
                    .populate_existing().first())
         return self._identity_for_workspace_records(workspace_id, session_id, records)
 
-    def _identity_for_workspace_records(self, workspace_id, session_id, records):
+    def _identity_for_workspace_records(self, workspace_id, session_id, records, *, prelocked_target=None, preloaded_revision=_UNSET):
         if records is None:
-            raise ProviderUnavailable('Editing session unavailable')
+            raise EditorAuthenticationDenied('Editing session unavailable')
         row, basis, actor = records
         now = int(self.clock())
         if (row is None or row.id != session_id or row.capture_policy != self.capture_policy
                 or row.revoked_at is not None or row.expires_at <= datetime.utcfromtimestamp(now)):
-            raise ProviderUnavailable('Editing session unavailable')
+            raise EditorAuthenticationDenied('Editing session unavailable')
         if basis is None:
-            raise ProviderUnavailable('Editing basis unavailable')
+            raise EditorAuthorizationDenied('Editing basis unavailable')
         if basis.workspace_id != workspace_id:
-            raise ProviderUnavailable('Editing workspace unavailable')
+            raise EditorAuthorizationDenied('Editing workspace unavailable')
         if actor is None:
-            raise ProviderUnavailable('Editing basis unavailable')
+            raise EditorAuthorizationDenied('Editing basis unavailable')
         target = SubmissionTarget(basis.team_id, basis.project_id, basis.task_id,
                                   basis.member_id, basis.folder_path)
-        row, basis = self._validate_identity(target, row, basis, basis.source_generation, actor)
+        row, basis = self._validate_identity(
+            target, row, basis, basis.source_generation, actor,
+            prelocked_target=prelocked_target, preloaded_revision=preloaded_revision)
         if basis.workspace_id != workspace_id:
-            raise ProviderUnavailable('Editing workspace unavailable')
+            raise EditorAuthorizationDenied('Editing workspace unavailable')
         return target, row, basis
 
     def _identity_records(self, session_id):
@@ -117,50 +153,96 @@ class EditingSessions:
                    .filter(models.WorkEditingSession.id == session_id)
                    .populate_existing().first())
         if records is None:
-            raise ProviderUnavailable('Editing session unavailable')
+            raise EditorAuthenticationDenied('Editing session unavailable')
         row, basis = records
         now = int(self.clock())
         if (row is None or row.capture_policy != self.capture_policy
                 or row.revoked_at is not None or row.expires_at <= datetime.utcfromtimestamp(now)):
-            raise ProviderUnavailable('Editing session unavailable')
+            raise EditorAuthenticationDenied('Editing session unavailable')
         if basis is None:
-            raise ProviderUnavailable('Editing basis unavailable')
+            raise EditorAuthorizationDenied('Editing basis unavailable')
         return row, basis
 
-    def _validate_identity(self, target, row, basis, generation, actor=None):
+    def _validate_identity(self, target, row, basis, generation, actor=None, *, prelocked_target=None, preloaded_revision=_UNSET):
         if actor is None:
             actor = self.db.get(models.User, row.member_id)
         if basis is None or actor is None or basis.state != 'ACTIVE' or basis.member_id != row.member_id:
-            raise ProviderUnavailable('Editing basis unavailable')
+            raise EditorAuthorizationDenied('Editing basis unavailable')
         target_lock_started = time.perf_counter()
-        current = self.target_locker(self.db, actor, basis.team_id, basis.project_id, basis.task_id)
+        current = (
+            prelocked_target
+            if prelocked_target is not None else
+            self.target_locker(self.db, actor, basis.team_id, basis.project_id, basis.task_id)
+        )
         target_lock_ms = (time.perf_counter() - target_lock_started) * 1000
         refresh_started = time.perf_counter()
-        records = (self.db.query(models.WorkEditingSession, models.WorkBasis, models.WorkWorkspaceRevision)
-                   .outerjoin(models.WorkBasis, models.WorkEditingSession.basis_id == models.WorkBasis.id)
-                   .outerjoin(models.WorkWorkspaceRevision,
-                              models.WorkWorkspaceRevision.workspace_id == models.WorkBasis.workspace_id)
-                   .filter(models.WorkEditingSession.id == row.id)
-                   .populate_existing().first())
-        refresh_ms = (time.perf_counter() - refresh_started) * 1000
-        if max(target_lock_ms, refresh_ms) >= 100:
-            logging.getLogger(__name__).warning(
-                'Editor identity database substage target_lock_ms=%.1f refresh_ms=%.1f',
-                target_lock_ms, refresh_ms)
-        if records is None:
-            raise ProviderUnavailable('Editing session unavailable')
-        row, basis, revision = records
-        if basis is None:
-            raise ProviderUnavailable('Editing basis unavailable')
+        if prelocked_target is not None and preloaded_revision is not _UNSET:
+            revision = preloaded_revision
+        elif self.db.get_bind().dialect.name == 'postgresql':
+            from app.db.prepared import execute_prepared
+            mapped = execute_prepared(
+                self.db,
+                'p1_refresh_session_v1',
+                _POSTGRES_REFRESH_SESSION_SQL,
+                {'session_id': row.id},
+                ('session_id',),
+                fallback_on_missing=True,
+            ).mappings().first()
+            refresh_ms = (time.perf_counter() - refresh_started) * 1000
+            if max(target_lock_ms, refresh_ms) >= 100:
+                logging.getLogger(__name__).warning(
+                    'Editor identity database substage target_lock_ms=%.1f refresh_ms=%.1f',
+                    target_lock_ms, refresh_ms)
+            if mapped is None:
+                raise EditorAuthenticationDenied('Editing session unavailable')
+            if mapped['basis_id'] is None:
+                raise EditorAuthorizationDenied('Editing basis unavailable')
+            row = SimpleNamespace(
+                id=mapped['session_id'],
+                basis_id=mapped['session_basis_id'],
+                member_id=mapped['session_member_id'],
+                capture_policy=mapped['session_capture_policy'],
+                revoked_at=mapped['session_revoked_at'],
+                expires_at=mapped['session_expires_at'],
+            )
+            basis = SimpleNamespace(
+                id=mapped['basis_id'],
+                state=mapped['basis_state'],
+                member_id=mapped['basis_member_id'],
+                workspace_id=mapped['basis_workspace_id'],
+                source_generation=mapped['basis_source_generation'],
+                folder_path=mapped['basis_folder_path'],
+            )
+            revision = (
+                SimpleNamespace(generation=mapped['revision_generation'])
+                if mapped['revision_generation'] is not None else None
+            )
+        else:
+            records = (self.db.query(models.WorkEditingSession, models.WorkBasis, models.WorkWorkspaceRevision)
+                       .outerjoin(models.WorkBasis, models.WorkEditingSession.basis_id == models.WorkBasis.id)
+                       .outerjoin(models.WorkWorkspaceRevision,
+                                  models.WorkWorkspaceRevision.workspace_id == models.WorkBasis.workspace_id)
+                       .filter(models.WorkEditingSession.id == row.id)
+                       .populate_existing().first())
+            refresh_ms = (time.perf_counter() - refresh_started) * 1000
+            if max(target_lock_ms, refresh_ms) >= 100:
+                logging.getLogger(__name__).warning(
+                    'Editor identity database substage target_lock_ms=%.1f refresh_ms=%.1f',
+                    target_lock_ms, refresh_ms)
+            if records is None:
+                raise EditorAuthenticationDenied('Editing session unavailable')
+            row, basis, revision = records
+            if basis is None:
+                raise EditorAuthorizationDenied('Editing basis unavailable')
         now = int(self.clock())
         if (row.capture_policy != self.capture_policy or row.revoked_at is not None
                 or row.expires_at <= datetime.utcfromtimestamp(now)):
-            raise ProviderUnavailable('Editing session unavailable')
+            raise EditorAuthenticationDenied('Editing session unavailable')
         if row.member_id != actor.id or basis.state != 'ACTIVE' or basis.member_id != row.member_id:
-            raise ProviderUnavailable('Editing basis revoked')
+            raise EditorAuthorizationDenied('Editing basis revoked')
         if (row.basis_id != basis.id or current != target or current.folder_path != basis.folder_path
                 or basis.source_generation != generation or revision is None or revision.generation != generation):
-            raise ProviderUnavailable('Editing binding unavailable')
+            raise EditorAuthorizationDenied('Editing binding unavailable')
         return row, basis
 
     def open(self, actor, basis):
@@ -172,7 +254,7 @@ class EditingSessions:
         self.db.add(row)
         self.db.flush()
         try:
-            self.verify(target, row.id, basis.source_generation)
+            self.verify(target, row.id, basis.source_generation, prelocked_target=target)
             self.db.commit()
         except Exception:
             self.db.rollback()
@@ -188,18 +270,20 @@ class SnapshotEditingSessions(EditingSessions):
     """
     capture_policy = 'SAVED_SNAPSHOT_V1'
 
-    def verify(self, target, session_id, generation):
+    def verify(self, target, session_id, generation, *, prelocked_target=None):
         from app.submission_authorization import SnapshotSession
-        row, basis = self.identity(target, session_id, generation)
+        row, basis = self.identity(target, session_id, generation, prelocked_target=prelocked_target)
         return SnapshotSession(target, row.id, generation,
             int(row.expires_at.replace(tzinfo=timezone.utc).timestamp()),basis.id,basis.workspace_id)
 
-    def verify_workspace(self, workspace_id, session_id, *, records=None):
+    def verify_workspace(self, workspace_id, session_id, *, records=None, prelocked_target=None, preloaded_revision=_UNSET):
         from app.submission_authorization import SnapshotSession
         target, row, basis = (
             self.identity_for_workspace(workspace_id, session_id)
             if records is None else
-            self._identity_for_workspace_records(workspace_id, session_id, records)
+            self._identity_for_workspace_records(
+                workspace_id, session_id, records, prelocked_target=prelocked_target,
+                preloaded_revision=preloaded_revision)
         )
         return SnapshotSession(target, row.id, basis.source_generation,
             int(row.expires_at.replace(tzinfo=timezone.utc).timestamp()),basis.id,basis.workspace_id)
@@ -211,31 +295,181 @@ class SnapshotEditingSessions(EditingSessions):
 
 class WorkEnvironment:
     """既存サービスへ準備・新世代取得を接続する。実rootやURLはHTTPから受けない。"""
-    def __init__(self, service, sessions=None, *, editor_gateway=False):
+    def __init__(self, service, sessions=None, *, editor_gateway=False, provisioner=None):
         self.service = service
         self.sessions = sessions or EditingSessions(service.db)
         self.editor_gateway = editor_gateway
+        from app.workspace_provisioner import DeniedProvisioner
+        self.provisioner = provisioner or DeniedProvisioner()
+
+    def _verify_unconfigured_target_access(self, db, actor, team, project, task):
+        """自動配備有効時に提出対象が未登録のタスクについて、既存と同じ所属・担当権限を検証する。"""
+        from app.submission_scope import TargetForbidden, TargetInvalid
+        if not isinstance(actor, models.User) or db.get(models.User, actor.id, populate_existing=True) is None:
+            raise TargetForbidden('Authenticated user required')
+        proj_row = db.query(models.Project).filter_by(id=project, team_id=team).first()
+        task_row = db.query(models.Task).filter_by(id=task, team_id=team).first()
+        if proj_row is None or task_row is None or task_row.project_id != project:
+            raise TargetInvalid('Task/project/team does not match')
+        if db.query(models.TeamMember).filter_by(team_id=team, user_id=actor.id).first() is None:
+            raise TargetForbidden('Current team membership required')
+        if task_row.assignee_id != actor.id:
+            raise TargetForbidden('Submission is restricted to the registered assigned student')
 
     def status(self, actor, team, project, task):
-        lock_target(self.service.db, actor, team, project, task)
+        db = self.service.db
+        if (getattr(self.provisioner, 'enabled', False)
+                and db.get(models.TaskSubmissionTarget, task, populate_existing=True) is None):
+            self._verify_unconfigured_target_access(db, actor, team, project, task)
+        else:
+            lock_target_readonly(db, actor, team, project, task)
         # statusは初期化・失効・セッション作成を実行しない。
         connected = isinstance(self.sessions, SnapshotEditingSessions) or not isinstance(self.sessions.authority, DeniedAuthority)
         from app.task_review import DeniedWorkspaces
         ready = not isinstance(self.service.workspaces, DeniedWorkspaces)
-        return {'state': 'CONFIGURED' if ready else 'UNAVAILABLE', 'launch_enabled': ready and connected and self.editor_gateway,
+        active_basis = (
+            self.service.db.query(models.WorkBasis)
+            .filter_by(member_id=actor.id, team_id=team, project_id=project, task_id=task, state='ACTIVE')
+            .order_by(models.WorkBasis.created_at.desc())
+            .first()
+        )
+        launch_enabled = ready and connected and self.editor_gateway
+        prov = self.provisioner.status_for_basis(
+            self.service.db, active_basis, gateway_enabled=launch_enabled)
+        return {'state': 'CONFIGURED' if ready else 'UNAVAILABLE', 'launch_enabled': launch_enabled,
                 'prepare_enabled': ready,
                 'session_verification_available': connected, 'editor_url': None,
                 'capture_policy': self.sessions.capture_policy,
-                'reason': None if ready and connected else 'EDIT_SESSION_UNVERIFIED'}
+                'reason': None if ready and connected else 'EDIT_SESSION_UNVERIFIED',
+                'provisioning_enabled': bool(getattr(self.provisioner, 'enabled', False)),
+                **prov}
+
+    def provision_basis(self, actor, basis, *, retry=True):
+        db = self.service.db
+        lock_target(db, actor, basis.team_id, basis.project_id, basis.task_id)
+        if basis.member_id != actor.id or basis.state != 'ACTIVE':
+            raise TaskReviewError('WORK_BASIS_INACTIVE')
+        if not getattr(self.provisioner, 'enabled', False):
+            raise ProviderUnavailable('Workspace provisioner is not connected')
+        prov = self.provisioner.provision(db, actor, basis, retry=retry)
+        return {'basis_id': basis.id, 'workspace_id': basis.workspace_id, **prov}
+
+    def _integrated_expected_files(self, actor, old):
+        """統合済み提出内容と作業領域の一致判定用に、サーバー管理Gitから期待マニフェストを構築する。"""
+        db = self.service.db
+        if old is None or old.member_id != actor.id:
+            return None
+        pending = (
+            db.query(models.TaskSubmission.id)
+            .join(models.WorkCaptureBinding, models.WorkCaptureBinding.submission_id == models.TaskSubmission.id)
+            .filter(
+                models.WorkCaptureBinding.basis_id == old.id,
+                models.TaskSubmission.state == 'PROCESSING',
+            )
+            .first()
+        )
+        if pending is not None:
+            return None
+        sub = (
+            db.query(models.TaskSubmission)
+            .join(models.WorkCaptureBinding, models.WorkCaptureBinding.submission_id == models.TaskSubmission.id)
+            .join(models.TaskReviewConversion, models.TaskReviewConversion.submission_id == models.TaskSubmission.id)
+            .join(models.ChangeRequest, models.ChangeRequest.id == models.TaskReviewConversion.change_request_id)
+            .join(models.ChangeRequestIntegration, models.ChangeRequestIntegration.change_request_id == models.ChangeRequest.id)
+            .filter(
+                models.WorkCaptureBinding.basis_id == old.id,
+                models.WorkCaptureBinding.workspace_id == old.workspace_id,
+                models.WorkCaptureBinding.source_generation == old.source_generation,
+                models.TaskSubmission.student_id == actor.id,
+                models.TaskSubmission.team_id == old.team_id,
+                models.TaskSubmission.project_id == old.project_id,
+                models.TaskSubmission.task_id == old.task_id,
+                models.TaskSubmission.folder_path == old.folder_path,
+                models.TaskSubmission.state == 'SUBMITTED',
+                models.TaskReviewConversion.state == 'READY',
+                models.ChangeRequest.project_id == old.project_id,
+                models.ChangeRequest.submitted_by == actor.id,
+                models.ChangeRequestIntegration.status == 'COMPLETED',
+            )
+            .order_by(models.TaskSubmission.submitted_at.desc(), models.TaskSubmission.created_at.desc())
+            .first()
+        )
+        if sub is None or not sub.commit_id:
+            return None
+        newer = (
+            db.query(models.TaskSubmission.id)
+            .join(models.WorkCaptureBinding, models.WorkCaptureBinding.submission_id == models.TaskSubmission.id)
+            .filter(
+                models.WorkCaptureBinding.basis_id == old.id,
+                models.TaskSubmission.created_at > sub.created_at,
+            )
+            .first()
+        )
+        if newer is not None:
+            return None
+        try:
+            with self.service.session_factory(old.project_id) as git:
+                if git.basis_ref(old.id) != old.base_commit:
+                    return None
+                if git.read_ref(('task-submissions', sub.id)) != sub.commit_id:
+                    return None
+                base_entries = git.entries(old.base_commit)
+                sub_entries = git.entries(sub.commit_id)
+                prefix = old.folder_path + '/'
+                if all(p.startswith(prefix) for p in sub_entries):
+                    prefixed_sub = sub_entries
+                else:
+                    if any(not p or p.startswith('/') or '..' in p.split('/') for p in sub_entries):
+                        return None
+                    prefixed_sub = {prefix + p: v for p, v in sub_entries.items()}
+                merged = {p: v for p, v in base_entries.items() if not p.startswith(prefix)}
+                merged.update(prefixed_sub)
+                if len(merged) > 1000:
+                    return None
+                expected = {}
+                total_bytes = 0
+                for path, (mode, oid) in merged.items():
+                    if mode not in ('100644', '100755'):
+                        return None
+                    body = git.blob(oid)
+                    if len(body) > 1024 * 1024:
+                        return None
+                    total_bytes += len(body)
+                    if total_bytes > 10 * 1024 * 1024:
+                        return None
+                    expected[path] = [mode, hashlib.sha256(body).hexdigest()]
+                return expected
+        except Exception:
+            return None
 
     def prepare(self, actor, team, project, task, request_id, previous=None, session_id=None):
         db = self.service.db
+        if (getattr(self.provisioner, 'enabled', False)
+                and db.get(models.TaskSubmissionTarget, task, populate_existing=True) is None):
+            from app.submission_targets import register_system_submission_target
+            try:
+                register_system_submission_target(
+                    db,
+                    actor=actor,
+                    team_id=team,
+                    project_id=project,
+                    task_id=task,
+                    student_id=actor.id,
+                )
+            except Exception:
+                db.rollback()
+                raise
         lock_target(db, actor, team, project, task)
         existing = db.query(models.WorkEnvironmentOperation).filter_by(member_id=actor.id, request_id=request_id).first()
         if existing:
             if (existing.team_id, existing.project_id, existing.task_id, existing.previous_basis_id, existing.editing_session_id) != (team, project, task, previous, session_id):
                 raise TaskReviewError('ENVIRONMENT_REQUEST_CONFLICT')
-            return self.operation_public(existing)
+            result = self.operation_public(existing)
+            if getattr(self.provisioner, 'enabled', False) and existing.state == 'CONFIRMED' and existing.result_basis_id:
+                existing_basis = db.get(models.WorkBasis, existing.result_basis_id, populate_existing=True)
+                result.update(self.provisioner.status_for_basis(
+                    db, existing_basis, gateway_enabled=self.editor_gateway))
+            return result
         if not self.status(actor, team, project, task)['prepare_enabled']:
             raise ProviderUnavailable('Environment is not connected')
         if bool(previous) != bool(session_id):raise TaskReviewError('ENVIRONMENT_REQUEST_CONFLICT')
@@ -259,7 +493,32 @@ class WorkEnvironment:
             # 最新版取得は方式Cでも別問題。未保存変更を保護できない間は拒否する。
             if isinstance(saved, VerifiedSession) and saved.saved is not True:raise TaskReviewError('UNSAVED_CHANGES')
             check = getattr(self.service.workspaces, 'unchanged', None)
-            if check is None or check(old) is not True:raise TaskReviewError('UNSUBMITTED_CHANGES')
+            if check is None:
+                raise TaskReviewError('UNSUBMITTED_CHANGES')
+            if check(old) is not True:
+                expected_files = self._integrated_expected_files(actor, old)
+                if expected_files is None:
+                    raise TaskReviewError('UNSUBMITTED_CHANGES')
+                try:
+                    matched = check(old, expected_files=expected_files)
+                except TypeError:
+                    matched = False
+                if matched is not True:
+                    raise TaskReviewError('UNSUBMITTED_CHANGES')
+        if previous is None:
+            storage = getattr(self.service, 'storage', None)
+            if storage is not None and hasattr(storage, 'initialize'):
+                if storage.status(project, actor.id).get('repository_state') != 'ready':
+                    storage.initialize(project)
+                with self.service.session_factory(project) as git:
+                    if git.read_ref(('heads', 'main')) is None:
+                        target = lock_target(db, actor, team, project, task)
+                        tree = git.tree({f'{target.folder_path}/README.md': ('100644', f'# Task {task}\n'.encode('utf-8'))})
+                        commit = git.run('commit-tree', tree, data=b'Initial repository setup\n').decode().strip()
+                        with git.git_lock(git.shared, 'packed-refs.lock'), git.new_directory(git.shared, 'refs') as refs:
+                            with git.new_directory(refs, 'heads') as heads:
+                                if git.read_ref(('heads', 'main')) is None:
+                                    git.write_once(heads, 'main', (commit + '\n').encode())
         operation = models.WorkEnvironmentOperation(id=str(uuid4()), request_id=request_id,
             member_id=actor.id, team_id=team, project_id=project, task_id=task,
             previous_basis_id=previous, editing_session_id=session_id, state='PROCESSING')
@@ -292,7 +551,19 @@ class WorkEnvironment:
             # 初期化が実行された可能性を隠さない。新ID発行・自動再実行はしない。
             db.rollback()
             raise ProviderUnavailable('Environment preparation outcome unknown') from None
-        return self.operation_public(operation)
+        result = self.operation_public(operation)
+        if getattr(self.provisioner, 'enabled', False):
+            try:
+                prov = self.provisioner.provision(db, actor, basis)
+            except TaskReviewError as exc:
+                prov = {
+                    'provisioning_state': 'FAILED',
+                    'auto_connect_ready': False,
+                    'editor_path': None,
+                    'provisioning_reason': exc.code,
+                }
+            result.update(prov)
+        return result
 
     @staticmethod
     def operation_public(row):

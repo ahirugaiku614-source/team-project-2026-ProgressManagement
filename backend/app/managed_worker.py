@@ -72,7 +72,7 @@ def execute(job):
         if action=='VERIFY':return {'verified':adapter.verify(proof)}
         if action=='UNCHANGED':
             basis=SimpleNamespace(id=proof.basis_id,workspace_id=proof.workspace_id,base_commit=proof.base_commit)
-            return {'unchanged':adapter.verify(proof) and adapter.unchanged(basis)}
+            return {'unchanged':adapter.verify(proof) and adapter.unchanged(basis,expected_files=job.get('files'))}
         raise ValueError('Unknown managed operation')
     finally:os.close(fd)
 

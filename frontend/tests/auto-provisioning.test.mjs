@@ -1,0 +1,169 @@
+import test from 'node:test'
+import assert from 'node:assert/strict'
+import { createWorkflow, initialState, provisioningStatusLabel } from '../src/code-sharing/workflow.mjs'
+
+const B1 = '11111111-1111-4111-8111-111111111111'
+const W1 = '22222222-2222-4222-8222-222222222222'
+const S1 = '33333333-3333-4333-8333-333333333333'
+const B2 = '44444444-4444-4444-8444-444444444444'
+const W2 = '55555555-5555-4555-8555-555555555555'
+const S2 = '66666666-6666-4666-8666-666666666666'
+
+function makeStorage() {
+  const map = new Map()
+  return {
+    getItem: k => map.get(k) ?? null,
+    setItem: (k, v) => map.set(k, v),
+    removeItem: k => map.delete(k),
+  }
+}
+
+test('provisioningStatusLabelは準備中・接続可能・失敗・再確認を正しく表示する', () => {
+  assert.equal(provisioningStatusLabel({ busy: true, operation: 'ENVIRONMENT', environment: null }), '準備中')
+  assert.equal(provisioningStatusLabel({ busy: false, environment: { provisioning_state: 'PROVISIONING' } }), '準備中')
+  assert.equal(provisioningStatusLabel({ busy: false, environment: { provisioning_state: 'READY', auto_connect_ready: true } }), '接続可能')
+  assert.equal(provisioningStatusLabel({ busy: false, environment: { provisioning_state: 'FAILED' } }), '失敗')
+  assert.equal(provisioningStatusLabel({ busy: false, environment: { provisioning_state: 'NOT_PROVISIONED' } }), '再確認')
+})
+
+test('Phase 3: prepareEnvironment後にauto_connect_readyなら自動で編集セッションとcode-server接続を確立する', async () => {
+  const clock = Date.parse('2026-12-06T00:00:00Z')
+  const timers = new Map()
+  let currentBasis = null
+  let envState = {
+    state: 'CONFIGURED', launch_enabled: true, prepare_enabled: true,
+    session_verification_available: true, provisioning_enabled: true,
+    provisioning_state: 'NOT_PROVISIONED', auto_connect_ready: false, editor_path: null,
+  }
+  const request = async (path, options = {}) => {
+    if (path.endsWith('/work-bases/current')) return { basis: currentBasis }
+    if (path.endsWith('/work-bases/environment') && !options.method) return envState
+    if (path.endsWith('/work-bases/environment') && options.method === 'POST') {
+      currentBasis = { id: B1, workspace_id: W1, state: 'ACTIVE', started_at: '2026-12-06T00:00:00Z', base_version: 'a'.repeat(40) }
+      envState = {
+        ...envState, provisioning_state: 'READY', auto_connect_ready: true,
+        editor_path: `/code-server/${W1}/`,
+      }
+      return { request_id: options.body.request_id, state: 'CONFIRMED', basis_id: B1, provisioning_state: 'READY', auto_connect_ready: true }
+    }
+    if (path.endsWith(`/work-bases/${B1}/editing-sessions`)) {
+      return { session_id: S1, expires_at: new Date(clock + 600000).toISOString() }
+    }
+    if (path.endsWith(`/work-bases/${B1}/editor-access`)) {
+      return { url: `/code-server/${W1}/`, expires_at: new Date(clock + 60000).toISOString() }
+    }
+    throw new Error('Unexpected request: ' + path)
+  }
+  const state = initialState()
+  Object.assign(state, { me: { id: 1 }, membership: true, teamId: 1, projectId: 1, taskId: 1 })
+  const model = createWorkflow({
+    request, state, storage: makeStorage(), now: () => clock,
+    scheduleEditorLease: (fn, ms) => { const id = {}; timers.set(id, { fn, ms }); return id },
+    cancelEditorLease: id => timers.delete(id),
+  })
+  await model.prepareEnvironment(false)
+  assert.equal(state.basis.id, B1)
+  assert.equal(state.sessionConnected, true)
+  assert.equal(state.editorUrl, `/code-server/${W1}/`)
+  assert.equal(timers.size, 1)
+  model.dispose()
+})
+
+test('Phase 3: 自動配備がFAILEDなら接続リンクを作らず、reprovisionEnvironmentで復旧・自動接続する', async () => {
+  const clock = Date.parse('2026-12-06T00:00:00Z')
+  const timers = new Map()
+  let currentBasis = null
+  let envState = {
+    state: 'CONFIGURED', launch_enabled: true, prepare_enabled: true,
+    session_verification_available: true, provisioning_enabled: true,
+    provisioning_state: 'NOT_PROVISIONED', auto_connect_ready: false, editor_path: null,
+  }
+  const request = async (path, options = {}) => {
+    if (path.endsWith('/work-bases/current')) return { basis: currentBasis }
+    if (path.endsWith('/work-bases/environment') && !options.method) return envState
+    if (path.endsWith('/work-bases/environment') && options.method === 'POST') {
+      currentBasis = { id: B1, workspace_id: W1, state: 'ACTIVE' }
+      envState = {
+        ...envState, provisioning_state: 'FAILED', auto_connect_ready: false,
+        editor_path: null, provisioning_reason: 'PROVISIONING_UNAVAILABLE',
+      }
+      return { request_id: options.body.request_id, state: 'CONFIRMED', basis_id: B1, provisioning_state: 'FAILED' }
+    }
+    if (path.endsWith(`/work-bases/${B1}/provision`) && options.method === 'POST') {
+      envState = {
+        ...envState, provisioning_state: 'READY', auto_connect_ready: true,
+        editor_path: `/code-server/${W1}/`, provisioning_reason: null,
+      }
+      return { basis_id: B1, workspace_id: W1, provisioning_state: 'READY', auto_connect_ready: true }
+    }
+    if (path.endsWith(`/work-bases/${B1}/editing-sessions`)) {
+      return { session_id: S1, expires_at: new Date(clock + 600000).toISOString() }
+    }
+    if (path.endsWith(`/work-bases/${B1}/editor-access`)) {
+      return { url: `/code-server/${W1}/`, expires_at: new Date(clock + 60000).toISOString() }
+    }
+    throw new Error('Unexpected request: ' + path)
+  }
+  const state = initialState()
+  Object.assign(state, { me: { id: 1 }, membership: true, teamId: 1, projectId: 1, taskId: 1 })
+  const model = createWorkflow({
+    request, state, storage: makeStorage(), now: () => clock,
+    scheduleEditorLease: (fn, ms) => { const id = {}; timers.set(id, { fn, ms }); return id },
+    cancelEditorLease: id => timers.delete(id),
+  })
+  await model.prepareEnvironment(false)
+  assert.equal(state.editorUrl, null)
+  assert.equal(state.sessionConnected, false)
+  assert.equal(provisioningStatusLabel(state), '失敗')
+
+  await model.reprovisionEnvironment()
+  assert.equal(state.sessionConnected, true)
+  assert.equal(state.editorUrl, `/code-server/${W1}/`)
+  assert.equal(provisioningStatusLabel(state), '接続可能')
+  model.dispose()
+})
+
+test('Phase 4: 最新版取得で新世代環境を作成し、旧leaseを停止して新code-serverへ自動接続する', async () => {
+  const clock = Date.parse('2026-12-06T00:00:00Z')
+  const timers = new Map()
+  let currentBasis = { id: B1, workspace_id: W1, state: 'ACTIVE' }
+  let envState = {
+    state: 'CONFIGURED', launch_enabled: true, prepare_enabled: true,
+    session_verification_available: true, provisioning_enabled: true,
+    provisioning_state: 'READY', auto_connect_ready: true, editor_path: `/code-server/${W1}/`,
+  }
+  const request = async (path, options = {}) => {
+    if (path.endsWith('/work-bases/current')) return { basis: currentBasis }
+    if (path.endsWith('/work-bases/environment') && !options.method) return envState
+    if (path.endsWith('/work-bases/environment') && options.method === 'POST') {
+      assert.equal(options.body.previous_basis_id, B1)
+      assert.equal(options.body.session_id, S1)
+      currentBasis = { id: B2, workspace_id: W2, state: 'ACTIVE' }
+      envState = { ...envState, editor_path: `/code-server/${W2}/` }
+      return { request_id: options.body.request_id, state: 'CONFIRMED', basis_id: B2, provisioning_state: 'READY', auto_connect_ready: true }
+    }
+    if (path.endsWith(`/work-bases/${B1}/editing-sessions`)) return { session_id: S1, expires_at: new Date(clock + 600000).toISOString() }
+    if (path.endsWith(`/work-bases/${B1}/editor-access`)) return { url: `/code-server/${W1}/`, expires_at: new Date(clock + 60000).toISOString() }
+    if (path.endsWith(`/work-bases/${B2}/editing-sessions`)) return { session_id: S2, expires_at: new Date(clock + 600000).toISOString() }
+    if (path.endsWith(`/work-bases/${B2}/editor-access`)) return { url: `/code-server/${W2}/`, expires_at: new Date(clock + 60000).toISOString() }
+    throw new Error('Unexpected request: ' + path)
+  }
+  const state = initialState()
+  Object.assign(state, { me: { id: 1 }, membership: true, teamId: 1, projectId: 1, taskId: 1, basis: currentBasis, environment: envState })
+  const model = createWorkflow({
+    request, state, storage: makeStorage(), now: () => clock,
+    scheduleEditorLease: (fn, ms) => { const id = {}; timers.set(id, { fn, ms }); return id },
+    cancelEditorLease: id => timers.delete(id),
+  })
+  await model.connectSession()
+  await model.openEditor()
+  assert.equal(state.editorUrl, `/code-server/${W1}/`)
+  const oldTimer = timers.keys().next().value
+
+  await model.prepareEnvironment(true)
+  assert.equal(timers.has(oldTimer), false)
+  assert.equal(state.basis.id, B2)
+  assert.equal(state.editorUrl, `/code-server/${W2}/`)
+  assert.equal(timers.size, 1)
+  model.dispose()
+})
