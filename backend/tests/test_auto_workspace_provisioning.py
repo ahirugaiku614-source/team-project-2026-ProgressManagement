@@ -796,3 +796,27 @@ class AutoWorkspaceProvisioningTests(unittest.TestCase):
             )
         self.assertEqual(conflict_res.status_code, 409, conflict_res.text)
         self.assertIsNone(self.db.query(models.WorkEnvironmentOperation).filter_by(request_id=req_id).first())
+
+        # 5. プロジェクト未設定タスク (task.project_id is None) への不正な自動登録の拒否と証跡不残留
+        no_proj_res = self.client.post(
+            f'/api/teams/{self.team.id}/tasks',
+            headers=self.headers('member'),
+            json={'title': 'No Project Task', 'project_id': None, 'assignee_id': self.member.id},
+        )
+        self.assertEqual(no_proj_res.status_code, 200, no_proj_res.text)
+        no_proj_tid = no_proj_res.json()['id']
+        with self.assertRaises(TargetInvalid):
+            register_system_submission_target(
+                self.db, actor=self.member, team_id=self.team.id,
+                project_id=self.project.id, task_id=no_proj_tid, student_id=self.member.id,
+            )
+        no_proj_req_id = str(uuid4())
+        prep_no_proj = self.client.post(
+            f'/api/teams/{self.team.id}/projects/{self.project.id}/tasks/{no_proj_tid}/work-bases/environment',
+            headers=self.headers('member'),
+            json={'request_id': no_proj_req_id},
+        )
+        self.assertEqual(prep_no_proj.status_code, 404, prep_no_proj.text)
+        self.assertIsNone(self.db.get(models.TaskSubmissionTarget, no_proj_tid))
+        self.assertIsNone(self.db.query(models.WorkBasis).filter_by(task_id=no_proj_tid).first())
+        self.assertIsNone(self.db.query(models.WorkEnvironmentOperation).filter_by(request_id=no_proj_req_id).first())
