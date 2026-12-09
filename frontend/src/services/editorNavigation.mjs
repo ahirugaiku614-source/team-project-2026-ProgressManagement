@@ -9,16 +9,15 @@ const positiveInt = (value) => {
  */
 export function pickEditorTargetTask(tasks, preferredTask = null) {
   const list = Array.isArray(tasks) ? tasks : [];
-  const hasFullContext = (task) => (
+  const isEligible = (task) => (
     task != null
+    && task.status !== 'DONE'
     && positiveInt(task.teamId ?? task.team_id) !== null
     && positiveInt(task.project_id) !== null
     && positiveInt(task.id) !== null
   );
-  if (hasFullContext(preferredTask)) return preferredTask;
-  return list.find((t) => hasFullContext(t) && t.status !== 'DONE')
-    || list.find(hasFullContext)
-    || null;
+  if (isEligible(preferredTask)) return preferredTask;
+  return list.find(isEligible) || null;
 }
 
 /**

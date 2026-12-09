@@ -1,5 +1,7 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
+import fs from 'node:fs'
+import { fileURLToPath } from 'node:url'
 import { buildCodeSharingEditorRoute, pickEditorTargetTask } from '../src/services/editorNavigation.mjs'
 import { createWorkflow } from '../src/code-sharing/workflow.mjs'
 
@@ -153,5 +155,43 @@ test('ensureEditorConnection: 配備上限エラー時は再配備をループ�
   assert.equal(model.state.taskId, null)
   await model.ensureEditorConnection()
   assert.equal(model.state.editorUrl, null)
+  model.dispose()
+})
+
+test('pickEditorTargetTask / buildCodeSharingEditorRoute: DONEタスクのみの場合は自動選択せず手動選択画面へ誘導する', () => {
+  const doneTask = { id: 5, teamId: 2, project_id: 4, status: 'DONE', due_date: '2026-12-01' }
+  assert.equal(pickEditorTargetTask([doneTask], doneTask), null)
+  assert.equal(pickEditorTargetTask([doneTask], null), null)
+  assert.deepEqual(buildCodeSharingEditorRoute([doneTask], doneTask), {
+    name: 'CodeSharing',
+    query: { team: '2', intent: 'editor' },
+  })
+})
+
+test('CodeSharing.vue: route.query.intentのみ変更時もapplyRouteが発火し、選択済みタスクへ自動接続できる', async () => {
+  const vuePath = fileURLToPath(new URL('../src/components/CodeSharing.vue', import.meta.url))
+  const source = fs.readFileSync(vuePath, 'utf8')
+  assert.match(source, /watch\(\(\)\s*=>\s*\[route\.query\.team,\s*route\.query\.project,\s*route\.query\.task,\s*route\.query\.intent\],\s*applyRoute\)/)
+
+  const { model, calls } = setupWorkflowWithState({
+    basis: null,
+    env: {
+      state: 'CONFIGURED',
+      prepare_enabled: true,
+      provisioning_enabled: true,
+      provisioning_state: 'NOT_PROVISIONED',
+      auto_connect_ready: false,
+    },
+  })
+  await model.bootstrap()
+  await model.selectTeam(2)
+  await model.selectProject(5)
+  await model.selectTask(10)
+  const beforeCount = calls.length
+  await model.ensureEditorConnection()
+  assert.equal(model.state.editorUrl, '/code-server/22222222-2222-4222-8222-222222222222/')
+  const afterCalls = calls.slice(beforeCount)
+  assert.ok(afterCalls.some((c) => c.method === 'POST' && c.path.endsWith('/work-bases/environment')))
+  assert.ok(afterCalls.some((c) => c.method === 'POST' && c.path.endsWith('/editor-access')))
   model.dispose()
 })

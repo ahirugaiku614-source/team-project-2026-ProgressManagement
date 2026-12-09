@@ -34,7 +34,7 @@ function choose(kind, value) {
     ? { team: state.teamId, project: value } : { team: state.teamId, project: state.projectId, task: value }
   router.replace({ name: 'CodeSharing', query: Object.fromEntries(Object.entries(query).filter(([, v]) => positiveId(v))) })
 }
-watch(() => [route.query.team, route.query.project, route.query.task], applyRoute)
+watch(() => [route.query.team, route.query.project, route.query.task, route.query.intent], applyRoute)
 onMounted(() => {
   unsubscribe = onAuthStateChanged(auth, async user => {
     routeRevision++; model.dispose()
