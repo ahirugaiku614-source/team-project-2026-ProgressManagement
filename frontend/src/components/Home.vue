@@ -1,273 +1,412 @@
-<template>
-  <div class="home-container">
 
-    <!-- 左側メニュー -->
+<template>
+  <div class="home-container" :class="{ 'communication-collapsed': communicationCollapsed }">
+
+    <!-- 左側ナビゲーション -->
     <aside class="left-panel">
 
-      <div class="top-buttons">
-        <button class="date-button">
-          本日：{{ todayLabel }}
-        </button>
-        <button class="other-button">
-          その他
-        </button>
+      <div class="workspace-brand">
+        <span class="brand-icon">&lt;/&gt;</span>
+        <strong>チーム開発ワークスペース</strong>
       </div>
 
-      <!-- 期限が最も近いもの -->
-      <button class="deadline-button" @click="goToSchedule">
-        <span class="card-title">期限が最も近いもの</span>
-        <span v-if="taskLoading">取得中...</span>
-        <span v-else-if="taskError">取得できませんでした</span>
-        <template v-else-if="nearestTask">
-          <span>{{ nearestTask.due_date }} 期限</span>
-          <span>プロジェクト：{{ nearestTask.projectName }}</span>
-          <strong>{{ nearestTask.title }}</strong>
-          <span :class="{ overdue: remainingDays(nearestTask.due_date) < 0 }">
-            {{ deadlineLabel(nearestTask.due_date) }}
+      <nav class="navigation">
+
+        <button class="nav-button active"
+          @click="router.push('/')">
+          <span class="nav-icon">⌂</span>
+          ホーム
+        </button>
+
+        <button class="nav-button"
+          @click="goToSchedule">
+          <span class="nav-icon">▦</span>
+          本日の作業
+        </button>
+
+        <div class="today-label">
+          {{ todayLabel }}
+        </div>
+
+        <button class="nav-button"
+          @click="goToSchedule">
+          <span class="nav-icon">◷</span>
+          期限が近いタスク
+        </button>
+
+        <!-- 最も近い期限 -->
+        <div class="deadline-card"
+          @click="goToSchedule"
+          role="button"
+          tabindex="0"
+          @keydown.enter="goToSchedule"
+          @keydown.space.prevent="goToSchedule">
+
+          <span class="muted">期限が最も近いもの</span>
+
+          <span v-if="taskLoading">
+            取得中...
           </span>
-        </template>
-        <span v-else>期限付きの未完了タスクはありません</span>
-      </button>
 
-      <!-- 期限が近いプロジェクト -->
-      <button
-        class="progress-button"
-        @click="goToSchedule"
-      >
-        <span>期限が近いプロジェクト</span>
-        <span class="small-text">プロジェクトの進捗を確認</span>
-      </button>
+          <span v-else-if="taskError">
+            取得できませんでした
+          </span>
 
-      <!-- プロジェクト一覧 -->
-      <button
-        class="project-list-button"
-        @click="goToCodeSharing"
-      >
-        <span>プロジェクト一覧</span>
-        <span class="small-text">参加中のプロジェクトを確認</span>
-      </button>
+          <template v-else-if="nearestTask">
+            <strong>{{ nearestTask.title }}</strong>
 
-      <!-- エディタ -->
-      <button
-        class="editor-button"
-        @click="goToEditor"
-      >
-        <span>エディタへ</span>
-        <span class="small-text">コードの作成・編集</span>
-      </button>
+            <small>
+              {{ nearestTask.projectName }}
+            </small>
 
-      <!-- 左下の設定・ログアウトボタン -->
+            <small>
+              期限：{{ nearestTask.due_date }}
+            </small>
+
+            <span :class="{
+              overdue: remainingDays(nearestTask.due_date) < 0
+            }">
+              {{ deadlineLabel(nearestTask.due_date) }}
+            </span>
+          </template>
+
+          <small v-else>
+            期限付きの未完了タスクはありません
+          </small>
+
+        </div>
+
+        <button class="nav-button"
+          @click="goToSchedule">
+          <span class="nav-icon">▤</span>
+          期限が近いプロジェクト
+        </button>
+
+        <div class="nav-divider"></div>
+
+        <button class="nav-button"
+          @click="goToCodeSharing">
+          <span class="nav-icon">▱</span>
+          プロジェクト一覧
+        </button>
+
+        <button class="nav-button"
+          @click="goToRegistration">
+          <span class="nav-icon">＋</span>
+          チーム・プロジェクト追加
+        </button>
+
+        <button class="nav-button"
+          @click="goToEditor">
+          <span class="nav-icon">&lt;/&gt;</span>
+          エディタ
+        </button>
+
+      </nav>
+
       <div class="bottom-buttons">
-        <button class="setting-button">
+
+        <button class="nav-button"
+          @click="showSettings = true">
+          <span class="nav-icon">⚙</span>
           設定
         </button>
 
-        <button
-          class="logout-button"
+        <button class="nav-button logout-button"
           @click="handleLogout"
-          :disabled="isLoggingOut"
-        >
+          :disabled="isLoggingOut">
+
+          <span class="nav-icon">↪</span>
+
           {{ isLoggingOut ? '処理中...' : 'ログアウト' }}
+
         </button>
+
       </div>
 
     </aside>
 
 
-    <!-- 中央部分 -->
+    <!-- 中央コンテンツ -->
     <main class="center-panel">
 
-      <div class="center-content">
+      <!-- 自分の担当作業 -->
+      <section class="panel">
 
-        <!-- ホームタイトル -->
-        <header class="home-header">
-          <div>
-            <h1>ホーム</h1>
-            <p>チーム開発ワークスペース</p>
-          </div>
+        <div class="panel-header">
 
-          <div class="header-actions">
-            <span class="welcome-label">
-              WORKSPACE
-            </span>
-          </div>
-        </header>
+          <h2>自分の担当作業</h2>
 
+          <button class="outline-button"
+            @click="loadMyTasks"
+            :disabled="taskLoading">
 
-        <!-- 最近編集したプロジェクト -->
-        <section class="recent-project">
+            ↻ 最新情報を取得
 
-          <div class="project-header">
-            <div>
-              <span class="section-label">
-                RECENT PROJECT
-              </span>
+          </button>
 
-              <h2>{{ projectName }}</h2>
-            </div>
+        </div>
 
-            <span class="status-badge">
-              ● 編集中
-            </span>
-          </div>
+        <p v-if="taskLoading" class="muted">
+          担当作業を取得しています...
+        </p>
 
-          <div class="project-description">
-            最後に編集したプロジェクト
-          </div>
+        <p v-else-if="taskError" class="overdue">
+          {{ taskError }}
+        </p>
 
-          <div class="project-meta">
-            <span>最終編集</span>
-            <strong>{{ lastEdited }}</strong>
-          </div>
+        <template v-else>
 
-          <div class="project-divider"></div>
+          <div class="task-summary">
 
+            <div class="summary-card">
 
-          <!-- メンバー一覧 -->
-          <div class="member-section">
+              <span class="summary-icon">☑</span>
 
-            <div class="member-header">
               <div>
-                <h3>プロジェクトメンバー</h3>
-                <p>このプロジェクトに参加しているメンバー</p>
-              </div>
-
-              <span class="member-count">
-                {{ members.length }} 人
-              </span>
-            </div>
-
-
-            <!-- メンバー表示 -->
-            <div class="member-list">
-
-              <div
-                v-for="member in members"
-                :key="member.id"
-                class="member-item"
-              >
-
-                <div
-                  class="member-avatar"
-                  :style="{ backgroundColor: member.color }"
-                >
-                  {{ member.name.charAt(0) }}
-                </div>
-
-                <div class="member-info">
-                  <strong>{{ member.name }}</strong>
-                  <span>{{ member.role }}</span>
-                </div>
-
-              </div>
-
-              <div
-                v-if="members.length === 0"
-                class="empty-members"
-              >
-                まだメンバーが登録されていません。
+                <small>担当タスク</small>
+                <strong>{{ myTasks.length }}</strong>
               </div>
 
             </div>
 
+            <div class="summary-card">
 
-            <!-- メンバー追加 -->
-            <button
-              class="add-member-button"
-              @click="addMember"
-            >
-              <span class="plus-icon">＋</span>
-              メンバーを追加
-            </button>
+              <span class="summary-icon">◔</span>
 
-          </div>
-
-        </section>
-
-
-        <!-- API連携：自分の担当作業 -->
-        <section class="my-task-panel">
-          <div class="my-task-header">
-            <h3>自分の担当作業</h3>
-            <button @click="loadMyTasks" :disabled="taskLoading">↻ 最新情報を取得</button>
-          </div>
-          <p v-if="taskLoading">担当作業を取得しています...</p>
-          <p v-else-if="taskError" class="overdue">{{ taskError }}</p>
-          <template v-else>
-            <div class="my-task-summary">
-              <div>担当タスク<strong>{{ myTasks.length }}</strong></div>
-              <div>作業中<strong>{{ myTasks.filter(t => t.status === 'IN_PROGRESS').length }}</strong></div>
-              <div>完了<strong>{{ myTasks.filter(t => t.status === 'DONE').length }}</strong></div>
-            </div>
-            <p>個人の進捗率：{{ myProgress }}%</p>
-            <div class="my-progress-track"><div :style="{ width: myProgress + '%' }"></div></div>
-            <p v-if="!myTasks.length">担当タスクはありません。</p>
-            <div v-for="task in myTasks" :key="`${task.teamId}-${task.id}`" class="my-task-row">
               <div>
-                <strong>{{ task.title }}</strong>
-                <small>{{ task.teamName }} / {{ task.projectName }}</small>
-                <small :class="{ overdue: task.status !== 'DONE' && task.due_date && remainingDays(task.due_date) < 0 }">
-                  {{ task.due_date ? '期限：' + task.due_date : '期限未設定' }}
-                  {{ task.status !== 'DONE' && task.due_date ? deadlineLabel(task.due_date) : '' }}
-                </small>
+                <small>作業中</small>
+                <strong>{{ inProgressCount }}</strong>
               </div>
-              <span :style="{ color: STATUS_COLORS[task.status] || '#64748b' }">{{ STATUS_LABELS[task.status] || task.status }}</span>
+
             </div>
-          </template>
-          <button class="my-schedule-button" @click="goToSchedule">スケジュールを確認する ›</button>
-        </section>
 
-        <!-- クイックアクセス -->
-        <section class="quick-access">
+            <div class="summary-card">
 
-          <h3>クイックアクセス</h3>
+              <span class="summary-icon">✓</span>
 
-          <div class="quick-grid">
+              <div>
+                <small>完了</small>
+                <strong>{{ completedCount }}</strong>
+              </div>
 
-            <button
-              class="quick-card"
-              @click="goToEditor"
-            >
-              <span class="quick-icon">⌨</span>
-              <strong>コード編集</strong>
-              <small>エディタを開く</small>
-            </button>
-
-            <button
-              class="quick-card"
-              @click="goToSchedule"
-            >
-              <span class="quick-icon">☑</span>
-              <strong>タスク管理</strong>
-              <small>作業状況を確認</small>
-            </button>
-
-            <button
-              class="quick-card"
-              @click="goToCodeSharing"
-            >
-              <span class="quick-icon">▤</span>
-              <strong>プロジェクト</strong>
-              <small>一覧を確認</small>
-            </button>
-
-            <button class="quick-card">
-              <span class="quick-icon">♧</span>
-              <strong>メンバー</strong>
-              <small>参加者を確認</small>
-            </button>
+            </div>
 
           </div>
 
-        </section>
+          <div class="progress-label">
+            個人の進捗率：{{ myProgress }}%
+          </div>
 
-      </div>
+          <div class="progress-track"
+            role="progressbar"
+            :aria-valuenow="myProgress"
+            aria-valuemin="0"
+            aria-valuemax="100">
+
+            <div class="progress-fill"
+              :style="{ width: myProgress + '%' }">
+            </div>
+
+          </div>
+
+        </template>
+
+      </section>
+
+
+      <!-- 担当タスク一覧 -->
+      <section class="panel task-panel">
+
+        <div class="panel-header">
+          <h2>
+            <span class="blue-text">▤</span>
+            担当タスク一覧
+          </h2>
+        </div>
+
+        <p v-if="taskLoading" class="muted">
+          読み込み中...
+        </p>
+
+        <p v-else-if="taskError" class="overdue">
+          タスクを取得できませんでした。
+        </p>
+
+        <p v-else-if="!myTasks.length" class="muted">
+          担当タスクはありません。
+        </p>
+
+        <div v-else class="task-list">
+
+          <div v-for="task in myTasks"
+            :key="`${task.teamId}-${task.id}`"
+            class="task-row">
+
+            <span class="task-icon">▤</span>
+
+            <div class="task-info">
+
+              <strong>{{ task.title }}</strong>
+
+              <small>
+                {{ task.teamName }} /
+                {{ task.projectName }}
+              </small>
+
+              <small :class="{
+                overdue:
+                  task.status !== 'DONE' &&
+                  task.due_date &&
+                  remainingDays(task.due_date) < 0
+              }">
+
+                {{ task.due_date
+                  ? '期限：' + task.due_date
+                  : '期限未設定' }}
+
+                {{ task.status !== 'DONE' && task.due_date
+                  ? deadlineLabel(task.due_date)
+                  : '' }}
+
+              </small>
+
+            </div>
+
+            <span class="task-status"
+              :class="{
+                'status-progress': task.status === 'IN_PROGRESS',
+                'status-done': task.status === 'DONE'
+              }">
+
+              {{ STATUS_LABELS[task.status] || task.status }}
+
+            </span>
+
+          </div>
+
+        </div>
+
+        <button class="primary-button schedule-button"
+          @click="goToSchedule">
+
+          ▦ スケジュールを確認する ›
+
+        </button>
+
+      </section>
+
+
+      <!-- メンバー欄 -->
+      <section class="panel member-panel">
+
+        <div class="panel-header">
+
+          <h2>
+            <span class="blue-text">♧</span>
+            メンバー
+            <small class="member-count">
+              {{ members.length }}人
+            </small>
+          </h2>
+
+          <button class="outline-button"
+            @click="addMember">
+
+            ＋ メンバーを追加
+
+          </button>
+
+        </div>
+
+        <div class="member-list">
+
+          <div v-for="member in members"
+            :key="member.id"
+            class="member-item">
+
+            <div class="member-avatar">
+              {{ (member.name || '?').charAt(0) }}
+            </div>
+
+            <div class="member-info">
+              <strong>{{ member.name }}</strong>
+              <small>{{ member.role }}</small>
+            </div>
+
+          </div>
+
+        </div>
+
+        <p v-if="memberLoading" class="muted">
+          メンバー情報を取得しています...
+        </p>
+
+        <p v-else-if="memberError" class="overdue">
+          {{ memberError }}
+        </p>
+
+        <p v-else-if="!members.length" class="muted">
+          メンバーが登録されていません。
+        </p>
+
+        <small v-if="previewMemberCount" class="preview-note">
+          この画面で追加した{{ previewMemberCount }}人はプレビューのみです。実際の招待・権限付与は行われていません。
+        </small>
+
+      </section>
 
     </main>
 
 
-    <!-- 右側のコミュニケーション欄 -->
-    <CommunicationPanel />
+    <!-- 右側コミュニケーション欄 -->
+    <CommunicationPanel
+      :members="members"
+      :projects="availableProjects"
+      :member-error="memberError"
+      v-model:collapsed="communicationCollapsed"
+      :author-name="currentUser?.name || auth.currentUser?.displayName || auth.currentUser?.email || '自分'"
+    />
+
+
+    <!-- 設定画面 -->
+    <div v-if="showSettings"
+      class="modal-overlay"
+      @click.self="showSettings = false">
+
+      <section class="settings-modal"
+        role="dialog"
+        aria-label="設定"
+        aria-modal="true">
+
+        <div class="panel-header">
+          <h2>設定</h2>
+          <button class="outline-button"
+            @click="showSettings = false">
+            ×
+          </button>
+        </div>
+
+        <div class="setting-row">
+          <span>テーマ</span>
+          <strong>ダークモード</strong>
+        </div>
+
+        <div class="setting-row">
+          <span>ログイン中</span>
+          <small>
+            {{ auth.currentUser?.email || '未取得' }}
+          </small>
+        </div>
+
+        <button class="primary-button"
+          @click="showSettings = false">
+          閉じる
+        </button>
+
+      </section>
+
+    </div>
 
   </div>
 </template>
@@ -275,140 +414,281 @@
 
 <script setup>
 import { ref, computed, onMounted } from "vue";
-import { getCurrentUser, getTeams, getProjects, getTasks, filterMyTasks, calculateProgress, STATUS_LABELS, STATUS_COLORS } from "../services/taskApi";
 import { useRouter } from "vue-router";
 import { signOut } from "firebase/auth";
 
 import { auth } from "../firebase";
 import CommunicationPanel from "./CommunicationPanel.vue";
 
+import {
+  getCurrentUser,
+  getTeams,
+  getProjects,
+  getMembers,
+  getTasks,
+  filterMyTasks,
+  calculateProgress,
+  STATUS_LABELS
+} from "../services/taskApi";
+
 const router = useRouter();
 
 const myTasks = ref([]);
+const availableProjects = ref([]);
+const members = ref([]);
+const currentUser = ref(null);
 const taskLoading = ref(false);
 const taskError = ref("");
-const todayLabel = computed(() => new Intl.DateTimeFormat("ja-JP", {
-  month: "long", day: "numeric", weekday: "long"
-}).format(new Date()));
-const myProgress = computed(() => calculateProgress(myTasks.value));
-const nearestTask = computed(() => myTasks.value
-  .filter(t => t.status !== "DONE" && t.due_date)
-  .sort((a, b) => a.due_date.localeCompare(b.due_date))[0] || null);
+const memberLoading = ref(false);
+const memberError = ref("");
+const isLoggingOut = ref(false);
+const showSettings = ref(false);
+const communicationCollapsed = ref(false);
+const previewMemberCount = computed(() =>
+  members.value.filter(member => member.isPreview).length
+);
 
+
+// 日付
+const todayLabel = computed(() =>
+  new Intl.DateTimeFormat("ja-JP", {
+    month: "long",
+    day: "numeric",
+    weekday: "long"
+  }).format(new Date())
+);
+
+
+// 進捗情報
+const myProgress = computed(() =>
+  calculateProgress(myTasks.value)
+);
+
+const inProgressCount = computed(() =>
+  myTasks.value.filter(
+    task => task.status === "IN_PROGRESS"
+  ).length
+);
+
+const completedCount = computed(() =>
+  myTasks.value.filter(
+    task => task.status === "DONE"
+  ).length
+);
+
+
+// 最も期限が近いタスク
+const nearestTask = computed(() =>
+  myTasks.value
+    .filter(task =>
+      task.status !== "DONE" && task.due_date
+    )
+    .sort((a, b) =>
+      a.due_date.localeCompare(b.due_date)
+    )[0] || null
+);
+
+
+// 残り日数
 function remainingDays(value) {
+
   const now = new Date();
   const [y, m, d] = value.split("-").map(Number);
-  return Math.round((Date.UTC(y, m - 1, d) - Date.UTC(now.getFullYear(), now.getMonth(), now.getDate())) / 86400000);
+
+  return Math.round(
+    (
+      Date.UTC(y, m - 1, d) -
+      Date.UTC(
+        now.getFullYear(),
+        now.getMonth(),
+        now.getDate()
+      )
+    ) / 86400000
+  );
 }
+
+
 function deadlineLabel(value) {
+
   const days = remainingDays(value);
-  return days < 0 ? `${-days}日超過` : days === 0 ? "本日期限" : `残り${days}日`;
+
+  if (days < 0) return `${-days}日超過`;
+  if (days === 0) return "本日期限";
+
+  return `残り${days}日`;
 }
+
+
+// 既存APIからタスク情報を取得
 async function loadMyTasks() {
+
   if (taskLoading.value) return;
+
   taskLoading.value = true;
   taskError.value = "";
+  memberLoading.value = true;
+  memberError.value = "";
+
   try {
+
     const user = await getCurrentUser();
+    currentUser.value = user;
     const teams = await getTeams();
-    const groups = await Promise.all(teams.map(async team => {
-      const [projects, tasks] = await Promise.all([getProjects(team.id), getTasks(team.id)]);
-      return filterMyTasks(tasks, user.id).map(task => ({
-        ...task,
-        teamId: team.id,
-        teamName: team.name,
-        projectName: projects.find(p => String(p.id) === String(task.project_id))?.name || "プロジェクト未設定"
+
+    const groups = await Promise.all(
+      teams.map(async team => {
+
+        const [projects, tasks] = await Promise.all([
+          getProjects(team.id),
+          getTasks(team.id)
+        ]);
+
+        return {
+          teamId: team.id,
+          teamName: team.name,
+          projects: projects.map(project => ({
+            id: `${team.id}-${project.id}`,
+            projectId: project.id,
+            teamId: team.id,
+            name: project.name,
+            teamName: team.name
+          })),
+
+          tasks: filterMyTasks(tasks, user.id)
+            .map(task => ({
+              ...task,
+              teamId: team.id,
+              teamName: team.name,
+              projectName: projects.find(
+                project =>
+                  String(project.id) ===
+                  String(task.project_id)
+              )?.name || "プロジェクト未設定"
+            }))
+        };
+
+      })
+    );
+
+    availableProjects.value =
+      groups.flatMap(group => group.projects);
+
+    myTasks.value = groups
+      .flatMap(group => group.tasks)
+      .sort((a, b) =>
+        Number(a.status === "DONE") -
+        Number(b.status === "DONE") ||
+        (a.due_date || "9999-12-31")
+          .localeCompare(b.due_date || "9999-12-31")
+      );
+
+    const memberResults = await Promise.allSettled(
+      groups.map(group => getMembers(group.teamId))
+    );
+    members.value = memberResults.flatMap((result, index) => {
+      if (result.status === "rejected") return [];
+
+      const team = groups[index];
+      return result.value.map(member => ({
+        id: `${team.teamId}-${member.user_id}`,
+        userId: member.user_id,
+        teamId: team.teamId,
+        teamName: team.teamName,
+        name: member.name || member.email,
+        role: member.role
       }));
-    }));
-    myTasks.value = groups.flat().sort((a, b) =>
-      Number(a.status === "DONE") - Number(b.status === "DONE") ||
-      (a.due_date || "9999-12-31").localeCompare(b.due_date || "9999-12-31"));
+    });
+
+    const failedTeams = memberResults
+      .map((result, index) =>
+        result.status === "rejected" ? groups[index].teamName : null
+      )
+      .filter(Boolean);
+
+    if (failedTeams.length) {
+      memberError.value =
+        `メンバー情報を取得できませんでした：${failedTeams.join("、")}`;
+    }
+
   } catch (error) {
+
     myTasks.value = [];
-    taskError.value = error.message || "担当作業の取得に失敗しました。";
+    availableProjects.value = [];
+    members.value = [];
+    memberError.value = "チーム情報を取得できないため、メンバー情報を表示できません。";
+
+    taskError.value =
+      error.message || "担当作業の取得に失敗しました。";
+
   } finally {
+
     taskLoading.value = false;
+    memberLoading.value = false;
+
   }
+
 }
+
 onMounted(loadMyTasks);
 
 
+// メンバー追加（画面内のみ）
+function addMember() {
 
-// =========================
-// プロジェクト情報
-// =========================
+  const name = window.prompt(
+    "画面内のプレビューに追加するメンバーの名前を入力してください（実際のチーム招待・権限付与は行われません）"
+  );
 
-const projectName = ref("画面表示エラーの解決方法");
+  if (!name || !name.trim()) return;
 
-const lastEdited = ref("2026年11月9日");
+  const trimmedName = name.trim();
 
+  if (members.value.some(
+    member => member.name === trimmedName
+  )) {
 
-// =========================
-// メンバー情報
-// =========================
+    window.alert("このメンバーはすでに登録されています。");
+    return;
 
-const members = ref([
-  {
-    id: 1,
-    name: "伊藤",
-    role: "管理者",
-    color: "#2563eb"
-  },
-  {
-    id: 2,
-    name: "田中",
-    role: "メンバー",
-    color: "#0d9488"
-  },
-  {
-    id: 3,
-    name: "佐藤",
-    role: "メンバー",
-    color: "#9333ea"
   }
-]);
 
+  members.value.push({
+    id: `preview-${Date.now()}`,
+    name: trimmedName,
+    role: "プレビュー",
+    isPreview: true
+  });
 
-// =========================
-// ページ移動機能
-// =========================
-
-// プロジェクト一覧へ移動
-function goToCodeSharing() {
-  console.log("プロジェクト一覧ボタンがクリックされました");
-  router.push("/CodeSharing");
 }
 
 
-// スケジュール画面へ移動
+// ページ移動
 function goToSchedule() {
   router.push("/schedule");
 }
 
-
-// エディタ画面へ移動
 function goToEditor() {
   router.push("/Editor");
 }
 
+function goToCodeSharing() {
+  router.push({ name: "CodeSharing" });
+}
 
-// =========================
-// ログアウト機能
-// =========================
+function goToRegistration() {
+  router.push({
+    name: "ProjectRegister",
+    query: { mode: "add" }
+  });
+}
 
-const isLoggingOut = ref(false);
 
+// ログアウト
 async function handleLogout() {
 
-  // 二重実行を防止
   if (isLoggingOut.value) return;
 
-  // ログアウト確認
-  const confirmLogout = window.confirm(
-    "ログアウトしますか？"
-  );
-
-  if (!confirmLogout) {
+  if (!window.confirm("ログアウトしますか？")) {
     return;
   }
 
@@ -416,15 +696,10 @@ async function handleLogout() {
 
   try {
 
-    // Firebaseからログアウト
     await signOut(auth);
-
-    // ログイン画面へ移動
     await router.replace("/login");
 
-  } catch (error) {
-
-    console.error("ログアウトエラー:", error);
+  } catch {
 
     window.alert(
       "ログアウトに失敗しました。もう一度お試しください。"
@@ -435,558 +710,410 @@ async function handleLogout() {
     isLoggingOut.value = false;
 
   }
-}
-
-
-// =========================
-// メンバー追加機能
-// =========================
-
-function addMember() {
-
-  const name = window.prompt(
-    "追加するメンバーの名前を入力してください"
-  );
-
-  // キャンセル・空欄の場合
-  if (!name || !name.trim()) {
-    return;
-  }
-
-  const trimmedName = name.trim();
-
-  // 同じ名前の重複登録を防止
-  const exists = members.value.some(
-    member => member.name === trimmedName
-  );
-
-  if (exists) {
-    window.alert(
-      "このメンバーはすでに登録されています。"
-    );
-    return;
-  }
-
-  // メンバーを追加
-  members.value.push({
-    id: Date.now(),
-    name: trimmedName,
-    role: "メンバー",
-    color: "#2563eb"
-  });
-
-  window.alert(
-    trimmedName + " さんをメンバーに追加しました。"
-  );
 
 }
 </script>
 
 
 <style scoped>
-
-/* 全体設定 */
 * {
   box-sizing: border-box;
 }
 
 .home-container {
-  display: flex;
+  --background: #101216;
+  --panel: #171a1f;
+  --surface: #20242b;
+  --border: #30363e;
+  --text: #e6edf3;
+  --muted: #9ca3af;
+  --blue: #2f81f7;
+  --error: #f87171;
+
+  display: grid;
+  grid-template-columns: minmax(200px, 18%) minmax(0, 1fr) minmax(280px, 30%);
 
   width: 100%;
-  max-width: none;
   height: 100vh;
   height: 100dvh;
 
-  min-width: 0;
-  min-height: 0;
+  background: var(--background);
+  color: var(--text);
+  color-scheme: dark;
 
-  margin: 0;
-  padding: 0;
-
-  background: #f1f5f9;
-
-  font-family:
-    "Noto Sans JP",
-    "Yu Gothic",
-    sans-serif;
-
+  font-family: "Noto Sans JP", "Yu Gothic", sans-serif;
+  font-size: 14px;
+  text-align: left;
   overflow: hidden;
 }
 
+.home-container.communication-collapsed {
+  grid-template-columns: minmax(200px, 18%) minmax(0, 1fr) 54px;
+}
 
-/* 共通ボタン */
 button {
-  cursor: pointer;
   font-family: inherit;
-  transition:
-    background 0.2s,
-    transform 0.2s;
-}
-
-button:hover {
-  filter: brightness(0.96);
-}
-
-
-/* =========================
-   左側メニュー
-========================= */
-
-.left-panel {
-  flex: 0 0 300px;
-  width: 300px;
-  max-width: 30%;
-
-  height: 100%;
-  min-height: 0;
-
-  background: #ffffff;
-  padding: 13px 18px;
-
-  display: flex;
-  flex-direction: column;
-  align-items: flex-start;
-
-  border-right: 1px solid #e2e8f0;
-
-  overflow-y: auto;
-}
-
-
-/* 上部ボタン */
-.top-buttons {
-  display: flex;
-  gap: 0;
-  width: 100%;
-  height: 33px;
-  flex-shrink: 0;
-}
-
-.date-button {
-  flex: 1;
-  min-width: 0;
-  height: 33px;
-
-  background: #f1f5f9;
-  border: 1px solid #cbd5e1;
-  border-radius: 5px 0 0 5px;
-}
-
-.other-button {
-  width: 75px;
-  height: 33px;
-
-  background: #e2e8f0;
-  border: 1px solid #cbd5e1;
-  border-left: none;
-  border-radius: 0 5px 5px 0;
-}
-
-
-/* 期限が最も近いもの */
-.deadline-button {
-  width: 100%;
-  min-height: 143px;
-
-  margin-top: 12px;
-  flex-shrink: 0;
-
-  display: flex;
-  flex-direction: column;
-  align-items: center;
-  justify-content: center;
-
-  gap: 8px;
-
-  background: #eff6ff;
-  border: 1px solid #bfdbfe;
-  border-radius: 9px;
-
-  color: #1e293b;
-  font-size: 14px;
-}
-
-.card-title {
-  font-size: 16px;
-  font-weight: bold;
-}
-
-
-/* 期限が近いプロジェクト */
-.progress-button {
-  width: 100%;
-  min-height: 100px;
-
-  margin-top: 13px;
-  flex-shrink: 0;
-
-  display: flex;
-  flex-direction: column;
-  align-items: center;
-  justify-content: center;
-
-  gap: 9px;
-
-  background: #f8fafc;
-  border: 1px solid #cbd5e1;
-  border-radius: 9px;
-
-  font-size: 16px;
-  font-weight: bold;
-}
-
-
-/* プロジェクト一覧 */
-.project-list-button {
-  width: 100%;
-  min-height: 95px;
-
-  margin-top: 12px;
-  flex-shrink: 0;
-
-  display: flex;
-  flex-direction: column;
-  justify-content: center;
-  align-items: center;
-
-  gap: 8px;
-
-  background: #f8fafc;
-  border: 1px solid #cbd5e1;
-  border-radius: 9px;
-
-  font-size: 16px;
-  font-weight: bold;
-}
-
-
-/* エディタ */
-.editor-button {
-  width: 100%;
-  min-height: 85px;
-
-  margin-top: 16px;
-  flex-shrink: 0;
-
-  display: flex;
-  flex-direction: column;
-  justify-content: center;
-  align-items: center;
-
-  gap: 8px;
-
-  background: #dbeafe;
-  border: 1px solid #93c5fd;
-  border-radius: 9px;
-
-  font-size: 17px;
-  font-weight: bold;
-}
-
-
-/* 小さい説明文字 */
-.small-text {
-  font-size: 11px;
-  font-weight: normal;
-  color: #64748b;
-}
-
-
-/* 左下の設定・ログアウトボタン */
-.bottom-buttons {
-  width: 100%;
-  display: flex;
-  align-items: center;
-  gap: 10px;
-
-  margin-top: auto;
-  margin-bottom: 10px;
-  padding-left: 7px;
-  flex-shrink: 0;
-}
-
-
-/* 設定 */
-.setting-button {
-  width: 87px;
-  height: 39px;
-  flex: 0 0 87px;
-
-  background: #f1f5f9;
-  border: 1px solid #cbd5e1;
-  border-radius: 6px;
-}
-
-
-/* =========================
-   中央部分
-========================= */
-
-.center-panel {
-  flex: 1 1 0;
-
-  min-width: 0;
-  min-height: 0;
-
-  height: 100%;
-
-  background: #f1f5f9;
-
-  overflow-y: auto;
-  overflow-x: hidden;
-
-  padding: 30px;
-}
-
-
-/* 中央部分の幅制限を解除 */
-.center-content {
-  width: 100%;
-  max-width: none;
-  min-width: 0;
-
-  margin: 0;
-}
-
-
-/* =========================
-   ホームヘッダー
-========================= */
-
-.home-header {
-  display: flex;
-  justify-content: space-between;
-  align-items: center;
-  gap: 12px;
-
-  margin-bottom: 25px;
-  flex-wrap: wrap;
-}
-
-.home-header h1 {
-  font-size: 27px;
-  color: #1e293b;
-  margin: 0;
-}
-
-.home-header p {
-  color: #64748b;
   font-size: 13px;
-  margin: 7px 0 0;
+  cursor: pointer;
+  transition: background 0.15s;
 }
 
-
-/* ヘッダー右側 */
-.header-actions {
-  display: flex;
-  align-items: center;
-  gap: 12px;
-}
-
-.welcome-label {
-  font-size: 11px;
-  font-weight: bold;
-  letter-spacing: 2px;
-
-  color: #64748b;
-  background: #e2e8f0;
-
-  padding: 9px 13px;
-  border-radius: 6px;
-}
-
-
-/* ログアウトボタン */
-.logout-button {
-  flex: 1;
-  min-width: 0;
-  height: 39px;
-  padding: 8px 10px;
-
-  background: #ef4444;
-  color: #ffffff;
-
-  border: none;
-  border-radius: 6px;
-
-  font-size: 13px;
-  font-weight: bold;
-  white-space: nowrap;
-}
-
-.logout-button:hover:not(:disabled) {
-  background: #dc2626;
-}
-
-.logout-button:disabled {
-  opacity: 0.6;
+button:disabled {
+  opacity: 0.5;
   cursor: not-allowed;
 }
 
-.logout-button:focus-visible {
-  outline: 3px solid rgba(239, 68, 68, 0.3);
-  outline-offset: 3px;
+button:focus-visible {
+  outline: 2px solid var(--blue);
+  outline-offset: 2px;
 }
 
-
-/* =========================
-   最近編集したプロジェクト
-========================= */
-
-.recent-project {
-  width: 100%;
-
-  background: #ffffff;
-  padding: 24px;
-
-  border: 1px solid #e2e8f0;
-  border-radius: 12px;
-
-  box-shadow:
-    0 3px 10px rgba(15, 23, 42, 0.04);
+h2 {
+  margin: 0;
+  font-size: 17px;
+  color: var(--text);
 }
 
-.project-header {
-  display: flex;
-  justify-content: space-between;
-  align-items: flex-start;
-  gap: 12px;
+small {
+  color: var(--muted);
 }
 
-.section-label {
-  color: #64748b;
-  font-size: 10px;
-  letter-spacing: 1.5px;
+.muted {
+  color: var(--muted);
+}
+
+.blue-text {
+  color: #79b8ff;
+  margin-right: 5px;
+}
+
+.overdue {
+  color: var(--error) !important;
   font-weight: bold;
 }
 
-.project-header h2 {
-  margin: 9px 0 0;
-  font-size: 21px;
-  color: #1e293b;
+
+/* 左側メニュー */
+.left-panel {
+  display: flex;
+  flex-direction: column;
+  min-height: 0;
+  padding: 16px 12px;
+  background: #111318;
+  border-right: 1px solid var(--border);
+  overflow-y: auto;
+}
+
+.workspace-brand {
+  display: flex;
+  align-items: center;
+  gap: 9px;
+  padding: 5px 0 20px;
+  border-bottom: 1px solid var(--border);
+  font-size: 12px;
+}
+
+.brand-icon {
+  display: grid;
+  place-items: center;
+  width: 32px;
+  height: 32px;
+  flex-shrink: 0;
+  border-radius: 6px;
+  background: #193b65;
+  color: #8ec5ff;
+  font-size: 15px;
+  font-weight: bold;
+}
+
+.navigation {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+  margin-top: 14px;
+}
+
+.nav-button {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  width: 100%;
+  min-height: 43px;
+  padding: 10px 12px;
+  border: 1px solid transparent;
+  border-radius: 5px;
+  background: transparent;
+  color: var(--text);
+  text-align: left;
+}
+
+.nav-button:hover {
+  background: #242932;
+}
+
+.nav-button.active {
+  background: #174580;
+  border-color: #245da2;
+  color: #ffffff;
+}
+
+.nav-icon {
+  width: 22px;
+  flex-shrink: 0;
+  font-size: 19px;
+  text-align: center;
+}
+
+.today-label {
+  padding: 0 12px 8px 46px;
+  color: var(--muted);
+  font-size: 11px;
+}
+
+.nav-divider {
+  height: 1px;
+  margin: 10px 0;
+  background: var(--border);
+}
+
+.deadline-card {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  margin: 2px 4px 8px;
+  padding: 12px;
+  background: #191d24;
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  font-size: 12px;
+  cursor: pointer;
   overflow-wrap: anywhere;
 }
 
-.status-badge {
-  flex-shrink: 0;
-
-  color: #15803d;
-  background: #dcfce7;
-
-  padding: 7px 11px;
-  border-radius: 20px;
-
-  font-size: 11px;
-  font-weight: bold;
+.deadline-card:hover {
+  border-color: var(--blue);
 }
 
-.project-description {
-  color: #64748b;
-  font-size: 12px;
-  margin-top: 15px;
-}
-
-.project-meta {
-  display: flex;
-  justify-content: space-between;
-  align-items: center;
-  gap: 10px;
-
-  margin-top: 12px;
-
-  font-size: 12px;
-  color: #64748b;
-}
-
-.project-meta strong {
-  color: #334155;
-  font-weight: 500;
-}
-
-.project-divider {
-  height: 1px;
-  background: #e2e8f0;
-  margin: 20px 0;
-}
-
-
-/* =========================
-   メンバー一覧
-========================= */
-
-.member-section {
-  width: 100%;
-}
-
-.member-header {
-  display: flex;
-  justify-content: space-between;
-  align-items: center;
-  gap: 10px;
-}
-
-.member-header h3 {
-  margin: 0;
-  color: #1e293b;
-  font-size: 16px;
-}
-
-.member-header p {
-  margin: 6px 0 0;
-  color: #94a3b8;
-  font-size: 11px;
-}
-
-.member-count {
-  flex-shrink: 0;
-
-  color: #2563eb;
-  background: #eff6ff;
-
-  padding: 6px 11px;
-  border-radius: 20px;
-
-  font-size: 12px;
-  font-weight: bold;
-}
-
-
-/* メンバーリスト */
-.member-list {
+.bottom-buttons {
   display: flex;
   flex-direction: column;
-  gap: 13px;
+  gap: 5px;
+  margin-top: auto;
+  padding-top: 20px;
+}
 
-  margin-top: 20px;
+.logout-button:hover {
+  background: #382023;
+  color: #f87171;
+}
+
+
+/* 中央コンテンツ */
+.center-panel {
+  min-width: 0;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 16px;
+  padding: 20px;
+  overflow-y: auto;
+}
+
+.panel {
+  flex-shrink: 0;
+  min-width: 0;
+  padding: 18px;
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  background: var(--panel);
+}
+
+.panel-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+  margin-bottom: 16px;
+}
+
+.outline-button {
+  padding: 7px 11px;
+  border: 1px solid #424a55;
+  border-radius: 5px;
+  background: transparent;
+  color: var(--text);
+}
+
+.outline-button:hover {
+  background: #292e36;
+}
+
+.primary-button {
+  width: 100%;
+  padding: 11px 14px;
+  border: 1px solid #2469c9;
+  border-radius: 6px;
+  background: #155fc5;
+  color: #ffffff;
+  font-weight: bold;
+}
+
+.primary-button:hover {
+  background: #2476df;
+}
+
+
+/* 担当作業 */
+.task-summary {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 10px;
+}
+
+.summary-card {
+  display: flex;
+  align-items: center;
+  gap: 14px;
+  padding: 15px;
+  background: var(--surface);
+  border: 1px solid var(--border);
+  border-radius: 6px;
+}
+
+.summary-icon {
+  color: #60a5fa;
+  font-size: 25px;
+}
+
+.summary-card small {
+  display: block;
+  font-size: 12px;
+}
+
+.summary-card strong {
+  display: block;
+  margin-top: 4px;
+  font-size: 26px;
+  line-height: 1.2;
+}
+
+.progress-label {
+  margin: 20px 0 10px;
+  font-weight: bold;
+}
+
+.progress-track {
+  height: 10px;
+  border-radius: 6px;
+  background: #353b44;
+  overflow: hidden;
+}
+
+.progress-fill {
+  height: 100%;
+  border-radius: 6px;
+  background: #2f81f7;
+  transition: width 0.3s;
+}
+
+
+/* タスク一覧 */
+.task-panel .panel-header {
+  padding-bottom: 14px;
+  margin-bottom: 0;
+  border-bottom: 1px solid var(--border);
+}
+
+.task-row {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  padding: 14px 4px;
+  border-bottom: 1px solid var(--border);
+}
+
+.task-icon {
+  display: grid;
+  place-items: center;
+  width: 30px;
+  height: 30px;
+  flex-shrink: 0;
+  border-radius: 5px;
+  background: #272d35;
+  color: #a5c7f2;
+}
+
+.task-info {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+  overflow-wrap: anywhere;
+}
+
+.task-info small {
+  font-size: 11px;
+}
+
+.task-status {
+  flex-shrink: 0;
+  padding: 5px 10px;
+  border-radius: 5px;
+  background: #30363d;
+  color: #c9d1d9;
+  font-size: 11px;
+  font-weight: bold;
+}
+
+.status-progress {
+  background: #193759;
+  color: #93c5fd;
+}
+
+.status-done {
+  background: #183c2b;
+  color: #86efac;
+}
+
+.schedule-button {
+  margin-top: 18px;
+}
+
+
+/* メンバー欄 */
+.member-count {
+  margin-left: 8px;
+  font-size: 11px;
+  font-weight: normal;
+}
+
+.member-list {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(190px, 100%), 1fr));
+  gap: 10px;
 }
 
 .member-item {
   display: flex;
   align-items: center;
-  gap: 12px;
-
-  padding: 9px;
-
-  background: #f8fafc;
-  border: 1px solid #f1f5f9;
-  border-radius: 8px;
+  gap: 10px;
+  min-width: 0;
+  padding: 12px 8px;
+  border: 1px solid var(--border);
+  border-radius: 6px;
 }
 
 .member-avatar {
-  width: 40px;
-  height: 40px;
-
+  display: grid;
+  place-items: center;
+  width: 36px;
+  height: 36px;
   flex-shrink: 0;
-
   border-radius: 50%;
-
-  display: flex;
-  justify-content: center;
-  align-items: center;
-
-  color: #ffffff;
-  font-size: 16px;
+  background: #293b50;
+  color: #93c5fd;
   font-weight: bold;
 }
 
@@ -994,273 +1121,158 @@ button:hover {
   display: flex;
   flex-direction: column;
   gap: 4px;
+  min-width: 0;
+  overflow-wrap: anywhere;
 }
 
 .member-info strong {
   font-size: 13px;
-  color: #334155;
 }
 
-.member-info span {
+.member-info small {
   font-size: 11px;
-  color: #64748b;
 }
 
-.empty-members {
-  color: #94a3b8;
-  font-size: 13px;
-  padding: 15px 0;
-}
-
-
-/* メンバー追加ボタン */
-.add-member-button {
-  width: 100%;
-  height: 43px;
-
-  margin-top: 18px;
-
-  background: #2563eb;
-  color: #ffffff;
-
-  border: none;
-  border-radius: 7px;
-
-  font-size: 13px;
-  font-weight: bold;
-}
-
-.add-member-button:hover {
-  background: #1d4ed8;
-}
-
-.plus-icon {
-  font-size: 18px;
-  margin-right: 5px;
-}
-
-
-/* =========================
-   クイックアクセス
-========================= */
-
-.quick-access {
-  margin-top: 25px;
-  padding-bottom: 20px;
-}
-
-.quick-access h3 {
-  color: #1e293b;
-  font-size: 16px;
-  margin: 0 0 14px;
-}
-
-.quick-grid {
-  display: grid;
-  grid-template-columns: repeat(2, minmax(0, 1fr));
-  gap: 12px;
-}
-
-.quick-card {
-  min-width: 0;
-  min-height: 90px;
-
-  padding: 13px;
-
-  display: flex;
-  flex-direction: column;
-  align-items: flex-start;
-  justify-content: center;
-
-  gap: 5px;
-
-  background: #ffffff;
-  border: 1px solid #e2e8f0;
-  border-radius: 9px;
-
-  text-align: left;
-}
-
-.quick-card:hover {
-  background: #eff6ff;
-  border-color: #93c5fd;
-}
-
-.quick-icon {
-  color: #2563eb;
-  font-size: 21px;
-}
-
-.quick-card strong {
-  color: #334155;
-  font-size: 13px;
-}
-
-.quick-card small {
-  color: #94a3b8;
+.preview-note {
+  display: block;
+  margin-top: 12px;
   font-size: 10px;
 }
 
 
-/* =========================
-   画面幅への対応
-========================= */
+/* 設定モーダル */
+.modal-overlay {
+  position: fixed;
+  inset: 0;
+  z-index: 100;
+  display: grid;
+  place-items: center;
+  padding: 20px;
+  background: rgba(0, 0, 0, 0.65);
+}
 
-@media (max-width: 1100px) {
+.settings-modal {
+  width: min(420px, 100%);
+  padding: 24px;
+  background: var(--panel);
+  border: 1px solid var(--border);
+  border-radius: 8px;
+}
 
-  .left-panel {
-    flex-basis: 240px;
-    width: 240px;
-    padding: 12px;
-  }
+.setting-row {
+  display: flex;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 16px 0;
+  border-bottom: 1px solid var(--border);
+  overflow-wrap: anywhere;
+}
 
-  .center-panel {
-    padding: 20px;
-  }
-
-  .home-header h1 {
-    font-size: 23px;
-  }
-
-  .recent-project {
-    padding: 18px;
-  }
+.settings-modal .primary-button {
+  margin-top: 20px;
 }
 
 
-/* 高さが小さい画面 */
-@media (max-height: 650px) {
-
-  .center-panel {
-    padding-top: 15px;
-    padding-bottom: 15px;
-  }
-
-  .home-header {
-    margin-bottom: 15px;
-  }
-
-  .home-header h1 {
-    font-size: 22px;
-  }
-
-  .recent-project {
-    padding: 16px;
-  }
-
-  .project-divider {
-    margin: 12px 0;
-  }
-
-  .member-list {
-    gap: 7px;
-    margin-top: 12px;
-  }
-
-  .member-item {
-    padding: 6px;
-  }
-
-  .member-avatar {
-    width: 32px;
-    height: 32px;
-  }
-
-  .add-member-button {
-    height: 36px;
-    margin-top: 12px;
-  }
-
-  .quick-access {
-    margin-top: 15px;
-  }
-
-  .quick-card {
-    min-height: 70px;
-  }
+/* スクロールバー */
+.left-panel,
+.center-panel {
+  scrollbar-width: thin;
+  scrollbar-color: #424a55 transparent;
 }
 
 
-/* スマートフォン対応 */
-@media (max-width: 700px) {
-
-  .left-panel {
-    flex-basis: 150px;
-    width: 150px;
-    padding: 8px;
+/* 画面幅への対応 */
+@media (max-width: 1200px) {
+  .home-container {
+    grid-template-columns: 210px minmax(0, 1fr) minmax(270px, 30%);
   }
 
-  .deadline-button {
-    font-size: 11px;
-    min-height: 120px;
-  }
-
-  .progress-button,
-  .project-list-button {
-    font-size: 12px;
-  }
-
-  .editor-button {
-    width: 100%;
+  .home-container.communication-collapsed {
+    grid-template-columns: 210px minmax(0, 1fr) 54px;
   }
 
   .center-panel {
     padding: 12px;
   }
 
-  .home-header h1 {
+  .panel {
+    padding: 14px;
+  }
+
+  .summary-card {
+    gap: 8px;
+    padding: 10px;
+  }
+
+  .summary-icon {
     font-size: 20px;
   }
 
-  .welcome-label {
-    display: none;
+}
+
+@media (max-width: 1000px) {
+  .home-container {
+    grid-template-columns: 190px minmax(0, 1fr);
+    height: auto;
+    min-height: 100dvh;
+    overflow: visible;
   }
 
-  .header-actions {
-    gap: 6px;
+  .left-panel {
+    grid-row: span 2;
+    grid-column: 1;
   }
 
-  .bottom-buttons {
-    gap: 5px;
-    padding-left: 0;
+  .center-panel {
+    overflow: visible;
   }
 
-  .setting-button {
-    flex: 1 1 0;
-    width: auto;
-    min-width: 0;
-    font-size: 11px;
+  .communication-panel {
+    grid-column: 2;
+    min-height: 480px;
   }
 
-  .logout-button {
-    flex: 1 1 0;
-    padding: 6px 3px;
-    font-size: 10px;
+  .home-container.communication-collapsed {
+    grid-template-columns: 190px minmax(0, 1fr);
   }
 
-  .recent-project {
-    padding: 12px;
+  .communication-panel.collapsed {
+    min-height: 54px;
+    height: 54px;
   }
 
-  .project-header h2 {
-    font-size: 16px;
+  .communication-panel.collapsed .communication-header {
+    flex-direction: row;
   }
 }
 
-/* 自分の担当作業 */
-.my-task-panel { margin-top: 20px; padding: 20px; background: white; border: 1px solid #e2e8f0; border-radius: 12px; color: #334155; text-align: left; }
-.my-task-header { display: flex; align-items: center; justify-content: space-between; gap: 10px; flex-wrap: wrap; }
-.my-task-header h3 { margin: 0; font-size: 16px; }
-.my-task-header button { background: white; border: 1px solid #cbd5e1; border-radius: 6px; padding: 8px; color: #475569; }
-.my-task-summary { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 8px; margin-top: 16px; }
-.my-task-summary div { background: #eff6ff; border-radius: 8px; padding: 10px; font-size: 12px; }
-.my-task-summary strong { display: block; font-size: 24px; color: #2563eb; }
-.my-progress-track { height: 9px; background: #e2e8f0; border-radius: 9px; overflow: hidden; margin-bottom: 14px; }
-.my-progress-track div { height: 100%; background: #16a34a; }
-.my-task-row { display: flex; align-items: center; justify-content: space-between; gap: 10px; padding: 12px 0; border-bottom: 1px solid #e2e8f0; font-size: 13px; }
-.my-task-row div { min-width: 0; overflow-wrap: anywhere; }
-.my-task-row small { display: block; color: #64748b; margin-top: 4px; }
-.my-task-row span { flex-shrink: 0; font-weight: bold; }
-.overdue, .my-task-row small.overdue { color: #dc2626; font-weight: bold; }
-.my-schedule-button { width: 100%; margin-top: 14px; padding: 10px; background: #2563eb; color: white; border: 0; border-radius: 7px; }
+@media (max-width: 600px) {
+  .home-container {
+    display: flex;
+    flex-direction: column;
+  }
+
+  .left-panel {
+    border-right: none;
+    border-bottom: 1px solid var(--border);
+    overflow: visible;
+  }
+
+  .member-list {
+    grid-template-columns: 1fr;
+  }
+
+  .summary-card {
+    padding: 10px;
+  }
+
+  .communication-panel {
+    width: 100%;
+  }
+
+  .communication-panel.collapsed {
+    min-height: 54px;
+    height: 54px;
+  }
+}
 </style>
