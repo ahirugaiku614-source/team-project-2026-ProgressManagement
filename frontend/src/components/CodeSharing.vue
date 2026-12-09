@@ -23,6 +23,10 @@ async function applyRoute() {
   if (project !== state.projectId) await model.selectProject(project)
   if (revision !== routeRevision) return
   if (task !== state.taskId) await model.selectTask(task)
+  if (revision !== routeRevision) return
+  if (route.query.intent === 'editor' && state.taskId) {
+    await model.ensureEditorConnection()
+  }
 }
 function choose(kind, value) {
   // コンテキストIDだけをURLへ保持する。確認ID・本文・許可値はURLへ入れない。
@@ -30,7 +34,7 @@ function choose(kind, value) {
     ? { team: state.teamId, project: value } : { team: state.teamId, project: state.projectId, task: value }
   router.replace({ name: 'CodeSharing', query: Object.fromEntries(Object.entries(query).filter(([, v]) => positiveId(v))) })
 }
-watch(() => [route.query.team, route.query.project, route.query.task], applyRoute)
+watch(() => [route.query.team, route.query.project, route.query.task, route.query.intent], applyRoute)
 onMounted(() => {
   unsubscribe = onAuthStateChanged(auth, async user => {
     routeRevision++; model.dispose()

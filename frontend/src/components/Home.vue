@@ -281,6 +281,7 @@
 <script setup>
 import { ref, computed, onMounted } from "vue";
 import { getCurrentUser, getTeams, getProjects, getTasks, filterMyTasks, calculateProgress, STATUS_LABELS, STATUS_COLORS } from "../services/taskApi";
+import { buildCodeSharingEditorRoute } from "../services/editorNavigation.mjs";
 import { useRouter } from "vue-router";
 import { signOut } from "firebase/auth";
 
@@ -394,9 +395,9 @@ function goToSchedule() {
 }
 
 
-// エディタ画面へ移動
+// エディタ画面（コード共有・code-server導線）へ移動
 function goToEditor() {
-  router.push("/Editor");
+  router.push(buildCodeSharingEditorRoute(myTasks.value, nearestTask.value));
 }
 
 
