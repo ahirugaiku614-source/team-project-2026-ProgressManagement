@@ -240,6 +240,42 @@ export function createWorkflow({ request, state = initialState(), storage = null
       }
     })
   }
+  async function ensureEditorConnection() {
+    // エディターボタン経由の遷移時に、対象タスクの自動配備・自動接続だけを行う。
+    // 失敗時や保留中の台帳がある場合は無限再試行しない。
+    if (!s.taskId || !s.projectId || !s.membership || s.loading || s.busy || s.journal?.pending) return
+    if (!s.environment?.provisioning_enabled) return
+    if (s.basis?.state !== 'ACTIVE') {
+      if (s.environment?.prepare_enabled && !s.environmentRetry) {
+        await prepareEnvironment(false)
+      }
+      return
+    }
+    const provState = s.environment?.provisioning_state
+    if (provState === 'READY' && s.environment?.auto_connect_ready === true) {
+      if (s.editorUrl) return
+      await mutate('EDITOR_ACCESS', async e => {
+        if (await autoConnectEditor(e)) {
+          s.message = 'code-server への接続準備を完了しました。下の「code-serverを開く」から編集を開始してください。'
+        }
+      })
+      return
+    }
+    if (provState === 'PROVISIONING') {
+      await mutate('PROVISION', async e => {
+        await waitForProvisioning(e)
+        if (e === epoch && s.environment?.provisioning_state === 'FAILED') {
+          s.error = explain({ code: s.environment.provisioning_reason || 'PROVISIONING_UNAVAILABLE' })
+        }
+      })
+      return
+    }
+    if (provState === 'FAILED') {
+      s.error = explain({ code: s.environment.provisioning_reason || 'PROVISIONING_UNAVAILABLE' })
+      return
+    }
+    await reprovisionEnvironment()
+  }
   async function autoConnectEditor(e) {
     if (sessionSource || !active() || s.journal?.pending || s.environment?.auto_connect_ready !== true) return false
     if (!managedSession) {
@@ -566,7 +602,7 @@ export function createWorkflow({ request, state = initialState(), storage = null
   }
   function dispose() { reset() }
   return { state: s, bootstrap, selectTeam, selectProject, selectTask, refreshWork, loadReviews, openReview,
-    refreshEnvironment, connectSession, openEditor, prepareEnvironment, reprovisionEnvironment, checkEnvironment, retryEnvironment, checkConfirmation,
+    refreshEnvironment, connectSession, openEditor, ensureEditorConnection, prepareEnvironment, reprovisionEnvironment, checkEnvironment, retryEnvironment, checkConfirmation,
     start, collect, checkResult, loadCandidates, confirmDeletions, preview, submit, reviewAction,
     invalidatePreview, canPreview, canSubmit, active, nextChange, dispose }
 }

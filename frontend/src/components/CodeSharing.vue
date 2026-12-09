@@ -23,6 +23,10 @@ async function applyRoute() {
   if (project !== state.projectId) await model.selectProject(project)
   if (revision !== routeRevision) return
   if (task !== state.taskId) await model.selectTask(task)
+  if (revision !== routeRevision) return
+  if (route.query.intent === 'editor' && state.taskId) {
+    await model.ensureEditorConnection()
+  }
 }
 function choose(kind, value) {
   // コンテキストIDだけをURLへ保持する。確認ID・本文・許可値はURLへ入れない。
