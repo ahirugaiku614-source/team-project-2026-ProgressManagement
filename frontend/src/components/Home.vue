@@ -214,6 +214,58 @@
 
       </section>
 
+      <!-- チーム全体の進捗 -->
+      <section class="panel team-progress-panel">
+        <div class="panel-header">
+          <h2>チーム全体の進捗</h2>
+          <button class="outline-button" @click="loadMyTasks" :disabled="taskLoading">
+            ↻ 最新情報を取得
+          </button>
+        </div>
+
+        <p v-if="taskLoading" class="muted">チーム進捗を取得しています...</p>
+        <p v-else-if="taskError" class="overdue">{{ taskError }}</p>
+        <template v-else>
+          <div class="team-selectors">
+            <label>
+              チーム
+              <select v-model="selectedTeamId" @change="onTeamScopeChange">
+                <option v-for="team in availableTeams" :key="team.id" :value="String(team.id)">
+                  {{ team.name }}
+                </option>
+              </select>
+            </label>
+            <label>
+              プロジェクト
+              <select v-model="selectedProjectId" :disabled="!selectedTeamProjects.length">
+                <option value="">チーム全体</option>
+                <option
+                  v-for="project in selectedTeamProjects"
+                  :key="project.id"
+                  :value="String(project.projectId)"
+                >
+                  {{ project.name }}
+                </option>
+              </select>
+            </label>
+          </div>
+
+          <div class="team-summary">
+            <div><span>全タスク</span><strong>{{ teamTaskStats.total }}</strong></div>
+            <div><span>未着手</span><strong class="todo-text">{{ teamTaskStats.todo }}</strong></div>
+            <div><span>作業中</span><strong class="working-text">{{ teamTaskStats.inProgress }}</strong></div>
+            <div><span>完了</span><strong class="done-text">{{ teamTaskStats.done }}</strong></div>
+            <div><span>進捗率</span><strong class="team-progress-rate">{{ teamProgress }}%</strong></div>
+          </div>
+
+          <div class="progress-label">
+            チーム全体の進捗率：{{ teamProgress }}%
+          </div>
+          <div class="progress-track" role="progressbar" :aria-valuenow="teamProgress" aria-valuemin="0" aria-valuemax="100">
+            <div class="progress-fill" :style="{ width: teamProgress + '%' }"></div>
+          </div>
+        </template>
+      </section>
 
       <!-- 担当タスク一覧 -->
       <section class="panel task-panel">
@@ -223,6 +275,7 @@
             <span class="blue-text">▤</span>
             担当タスク一覧
           </h2>
+          <small>{{ myTasks.length }}件</small>
         </div>
 
         <p v-if="taskLoading" class="muted">
@@ -239,7 +292,7 @@
 
         <div v-else class="task-list">
 
-          <div v-for="task in myTasks"
+          <div v-for="task in myTasks.slice(0, 4)"
             :key="`${task.teamId}-${task.id}`"
             class="task-row">
 
@@ -321,7 +374,7 @@
 
         <div class="member-list">
 
-          <div v-for="member in members"
+          <div v-for="member in members.slice(0, 4)"
             :key="member.id"
             class="member-item">
 
@@ -335,6 +388,14 @@
             </div>
 
           </div>
+          <button
+            v-if="members.length > 4"
+            type="button"
+            class="outline-button member-more"
+            @click="showMembers = true"
+          >
+            ほか{{ members.length - 4 }}人をすべて見る
+          </button>
 
         </div>
 
@@ -359,14 +420,18 @@
     </main>
 
 
-    <!-- 右側コミュニケーション欄 -->
-    <CommunicationPanel
-      :members="members"
-      :projects="availableProjects"
-      :member-error="memberError"
-      v-model:collapsed="communicationCollapsed"
-      :author-name="currentUser?.name || auth.currentUser?.displayName || auth.currentUser?.email || '自分'"
-    />
+    <!-- 右側チーム情報 -->
+    <aside class="right-panel" :class="{ collapsed: communicationCollapsed }">
+      <ActivityPanel :activities="recentActivities" />
+      <CommunicationPanel
+        :members="members"
+        :projects="availableProjects"
+        :recent-files="recentFiles"
+        :member-error="memberError"
+        v-model:collapsed="communicationCollapsed"
+        :author-name="currentUser?.name || auth.currentUser?.displayName || auth.currentUser?.email || '自分'"
+      />
+    </aside>
 
 
     <!-- 設定画面 -->
@@ -389,7 +454,7 @@
 
         <div class="setting-row">
           <span>テーマ</span>
-          <strong>ダークモード</strong>
+          <strong>ライトモード</strong>
         </div>
 
         <div class="setting-row">
@@ -408,6 +473,26 @@
 
     </div>
 
+    <div v-if="showMembers"
+      class="modal-overlay"
+      @click.self="showMembers = false">
+      <section class="settings-modal member-modal" role="dialog" aria-modal="true" aria-label="メンバー一覧">
+        <div class="panel-header">
+          <h2>メンバー（{{ members.length }}人）</h2>
+          <button class="outline-button" type="button" @click="showMembers = false">×</button>
+        </div>
+        <div class="member-modal-list">
+          <div v-for="member in members" :key="`modal-${member.id}`" class="member-item">
+            <div class="member-avatar">{{ (member.name || '?').charAt(0) }}</div>
+            <div class="member-info">
+              <strong>{{ member.name }}</strong>
+              <small>{{ member.role }}</small>
+            </div>
+          </div>
+        </div>
+      </section>
+    </div>
+
   </div>
 </template>
 
@@ -419,6 +504,7 @@ import { signOut } from "firebase/auth";
 
 import { auth } from "../firebase";
 import CommunicationPanel from "./CommunicationPanel.vue";
+import ActivityPanel from "./ActivityPanel.vue";
 
 import {
   getCurrentUser,
@@ -426,6 +512,7 @@ import {
   getProjects,
   getMembers,
   getTasks,
+  getFiles,
   filterMyTasks,
   calculateProgress,
   STATUS_LABELS
@@ -435,6 +522,10 @@ const router = useRouter();
 
 const myTasks = ref([]);
 const availableProjects = ref([]);
+const availableTeams = ref([]);
+const allTeamTasks = ref([]);
+const selectedTeamId = ref("");
+const selectedProjectId = ref("");
 const members = ref([]);
 const currentUser = ref(null);
 const taskLoading = ref(false);
@@ -443,10 +534,13 @@ const memberLoading = ref(false);
 const memberError = ref("");
 const isLoggingOut = ref(false);
 const showSettings = ref(false);
+const showMembers = ref(false);
 const communicationCollapsed = ref(false);
 const previewMemberCount = computed(() =>
   members.value.filter(member => member.isPreview).length
 );
+const recentActivities = ref([]);
+const recentFiles = ref([]);
 
 
 // 日付
@@ -474,6 +568,35 @@ const completedCount = computed(() =>
   myTasks.value.filter(
     task => task.status === "DONE"
   ).length
+);
+
+const selectedTeamProjects = computed(() =>
+  availableProjects.value.filter(
+    project => String(project.teamId) === selectedTeamId.value
+  )
+);
+
+const teamScopedTasks = computed(() => {
+  const teamTasks = allTeamTasks.value.filter(
+    task => String(task.teamId) === selectedTeamId.value
+  );
+  if (!selectedProjectId.value) return teamTasks;
+  return teamTasks.filter(
+    task => String(task.project_id) === selectedProjectId.value
+  );
+});
+
+const teamTaskStats = computed(() => ({
+  total: teamScopedTasks.value.length,
+  todo: teamScopedTasks.value.filter(task => task.status === "TODO").length,
+  inProgress: teamScopedTasks.value.filter(task => task.status === "IN_PROGRESS").length,
+  done: teamScopedTasks.value.filter(task => task.status === "DONE").length
+}));
+
+const teamProgress = computed(() =>
+  teamTaskStats.value.total
+    ? Math.round(teamTaskStats.value.done / teamTaskStats.value.total * 100)
+    : 0
 );
 
 
@@ -534,6 +657,7 @@ async function loadMyTasks() {
     const user = await getCurrentUser();
     currentUser.value = user;
     const teams = await getTeams();
+    availableTeams.value = teams;
 
     const groups = await Promise.all(
       teams.map(async team => {
@@ -553,7 +677,14 @@ async function loadMyTasks() {
             name: project.name,
             teamName: team.name
           })),
-
+          allTasks: tasks.map(task => ({
+            ...task,
+            teamId: team.id,
+            teamName: team.name,
+            projectName: projects.find(
+              project => String(project.id) === String(task.project_id)
+            )?.name || "プロジェクト未設定"
+          })),
           tasks: filterMyTasks(tasks, user.id)
             .map(task => ({
               ...task,
@@ -572,6 +703,15 @@ async function loadMyTasks() {
 
     availableProjects.value =
       groups.flatMap(group => group.projects);
+
+    allTeamTasks.value =
+      groups.flatMap(group => group.allTasks);
+
+    if (!availableTeams.value.some(team => String(team.id) === selectedTeamId.value)) {
+      selectedTeamId.value =
+        availableTeams.value.length ? String(availableTeams.value[0].id) : "";
+      selectedProjectId.value = "";
+    }
 
     myTasks.value = groups
       .flatMap(group => group.tasks)
@@ -614,6 +754,10 @@ async function loadMyTasks() {
 
     myTasks.value = [];
     availableProjects.value = [];
+    availableTeams.value = [];
+    allTeamTasks.value = [];
+    selectedTeamId.value = "";
+    selectedProjectId.value = "";
     members.value = [];
     memberError.value = "チーム情報を取得できないため、メンバー情報を表示できません。";
 
@@ -629,7 +773,121 @@ async function loadMyTasks() {
 
 }
 
-onMounted(loadMyTasks);
+function onTeamScopeChange() {
+  selectedProjectId.value = "";
+}
+
+async function loadRecentFiles() {
+  const userKey = auth.currentUser?.uid || "anonymous";
+  const storageKey = `recent-file-history:${userKey}`;
+  let localHistory = [];
+
+  try {
+    localHistory = JSON.parse(window.localStorage.getItem(storageKey) || "[]");
+  } catch {
+    localHistory = [];
+  }
+
+  try {
+    const files = await getFiles();
+    const serverHistory = files.map(file => ({
+      id: String(file.id),
+      name: file.name,
+      path: "個人ファイル",
+      updatedAt: file.updated_at,
+      userId: userKey,
+      teamId: null,
+      projectId: null
+    }));
+
+    const merged = [...localHistory, ...serverHistory]
+      .filter((file, index, list) =>
+        list.findIndex(item =>
+          item.id === file.id && item.userId === file.userId
+        ) === index
+      )
+      .sort((a, b) =>
+        new Date(b.updatedAt).getTime() - new Date(a.updatedAt).getTime()
+      )
+      .slice(0, 5);
+
+    recentFiles.value = merged;
+    recentActivities.value = merged
+      .filter(file => file.updatedAt)
+      .map(file => ({
+        id: `file-${file.userId}-${file.id}-${file.updatedAt}`,
+        type: "file",
+        action: "ファイルが更新",
+        target: file.name,
+        projectName: file.projectId ? "プロジェクト" : "",
+        updatedAt: file.updatedAt
+      }))
+      .sort((a, b) =>
+        new Date(b.updatedAt).getTime() - new Date(a.updatedAt).getTime()
+      )
+      .slice(0, 20);
+  } catch {
+    const fallbackHistory = localHistory
+      .sort((a, b) =>
+        new Date(b.updatedAt).getTime() - new Date(a.updatedAt).getTime()
+      )
+      .slice(0, 5);
+    recentFiles.value = fallbackHistory;
+    recentActivities.value = fallbackHistory.map(file => ({
+      id: `file-${file.userId}-${file.id}-${file.updatedAt}`,
+      type: "file",
+      action: "ファイルが更新",
+      target: file.name,
+      projectName: "",
+      updatedAt: file.updatedAt
+    }));
+  }
+}
+
+function openRecentFile(file) {
+  router.push({
+    name: "Editor",
+    query: {
+      fileId: file.id,
+      ...(file.teamId ? { teamId: file.teamId } : {}),
+      ...(file.projectId ? { projectId: file.projectId } : {})
+    }
+  });
+}
+
+function fileIcon(name) {
+  const extension = name?.split(".").pop()?.toLowerCase();
+  if (extension === "vue") return "V";
+  if (["js", "ts", "jsx", "tsx"].includes(extension)) return "JS";
+  if (["css", "html"].includes(extension)) return extension.toUpperCase();
+  if (["py", "python"].includes(extension)) return "PY";
+  if (["json"].includes(extension)) return "{}";
+  return "·";
+}
+
+function formatRelativeTime(value) {
+  if (!value) return "日時不明";
+  const date = new Date(value);
+  if (Number.isNaN(date.getTime())) return "日時不明";
+
+  const diffMinutes = Math.max(
+    0,
+    Math.floor((Date.now() - date.getTime()) / 60000)
+  );
+  if (diffMinutes < 1) return "たった今";
+  if (diffMinutes < 60) return `${diffMinutes}分前`;
+  if (diffMinutes < 1440) return `${Math.floor(diffMinutes / 60)}時間前`;
+  if (diffMinutes < 2880) return "昨日";
+  return new Intl.DateTimeFormat("ja-JP", {
+    month: "numeric",
+    day: "numeric"
+  }).format(date);
+}
+
+onMounted(() => {
+  loadMyTasks();
+  loadRecentFiles();
+});
 
 
 // メンバー追加（画面内のみ）
@@ -721,17 +979,20 @@ async function handleLogout() {
 }
 
 .home-container {
-  --background: #101216;
-  --panel: #171a1f;
-  --surface: #20242b;
-  --border: #30363e;
-  --text: #e6edf3;
-  --muted: #9ca3af;
-  --blue: #2f81f7;
-  --error: #f87171;
+  --background: #F5F7FA;
+  --panel: #FFFFFF;
+  --surface: #F8FAFC;
+  --border: #E2E8F0;
+  --text: #172033;
+  --muted: #64748B;
+  --blue: #087BFF;
+  --error: #DC2626;
 
   display: grid;
-  grid-template-columns: minmax(200px, 18%) minmax(0, 1fr) minmax(280px, 30%);
+  grid-template-columns:
+    clamp(200px, 18vw, 260px)
+    minmax(0, 1fr)
+    clamp(300px, 30vw, 440px);
 
   width: 100%;
   height: 100vh;
@@ -739,7 +1000,7 @@ async function handleLogout() {
 
   background: var(--background);
   color: var(--text);
-  color-scheme: dark;
+  color-scheme: light;
 
   font-family: "Noto Sans JP", "Yu Gothic", sans-serif;
   font-size: 14px;
@@ -799,9 +1060,9 @@ small {
   flex-direction: column;
   min-height: 0;
   padding: 16px 12px;
-  background: #111318;
+  background: #FFFFFF;
   border-right: 1px solid var(--border);
-  overflow-y: auto;
+  overflow: hidden;
 }
 
 .workspace-brand {
@@ -820,8 +1081,8 @@ small {
   height: 32px;
   flex-shrink: 0;
   border-radius: 6px;
-  background: #193b65;
-  color: #8ec5ff;
+  background: #E3EFFF;
+  color: #087BFF;
   font-size: 15px;
   font-weight: bold;
 }
@@ -848,13 +1109,13 @@ small {
 }
 
 .nav-button:hover {
-  background: #242932;
+  background: #F1F5F9;
 }
 
 .nav-button.active {
-  background: #174580;
-  border-color: #245da2;
-  color: #ffffff;
+  background: #E3EFFF;
+  border-color: transparent;
+  color: #087BFF;
 }
 
 .nav-icon {
@@ -882,7 +1143,7 @@ small {
   gap: 6px;
   margin: 2px 4px 8px;
   padding: 12px;
-  background: #191d24;
+  background: #F8FAFC;
   border: 1px solid var(--border);
   border-radius: 6px;
   font-size: 12px;
@@ -912,20 +1173,47 @@ small {
 .center-panel {
   min-width: 0;
   min-height: 0;
-  display: flex;
-  flex-direction: column;
-  gap: 16px;
-  padding: 20px;
-  overflow-y: auto;
+  display: grid;
+  grid-template-rows:
+    minmax(0, 25fr)
+    minmax(0, 19fr)
+    minmax(0, 39fr)
+    minmax(0, 17fr);
+  gap: 10px;
+  padding: 10px;
+  overflow: hidden;
+}
+
+.right-panel {
+  display: grid;
+  grid-template-rows: minmax(0, 2fr) minmax(0, 3fr);
+  gap: 10px;
+  min-width: 0;
+  min-height: 0;
+  padding: 10px;
+  overflow: hidden;
+  background: var(--background);
+}
+
+.right-panel.collapsed {
+  grid-template-rows: minmax(0, 1fr) 54px;
 }
 
 .panel {
-  flex-shrink: 0;
+  min-height: 0;
   min-width: 0;
-  padding: 18px;
+  padding: 12px;
   border: 1px solid var(--border);
   border-radius: 8px;
   background: var(--panel);
+}
+
+.task-panel,
+.member-panel,
+.team-progress-panel {
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
 }
 
 .panel-header {
@@ -934,33 +1222,34 @@ small {
   justify-content: space-between;
   gap: 10px;
   flex-wrap: wrap;
-  margin-bottom: 16px;
+  flex-shrink: 0;
+  margin-bottom: 8px;
 }
 
 .outline-button {
   padding: 7px 11px;
-  border: 1px solid #424a55;
+  border: 1px solid #CBD5E1;
   border-radius: 5px;
   background: transparent;
   color: var(--text);
 }
 
 .outline-button:hover {
-  background: #292e36;
+  background: #F1F5F9;
 }
 
 .primary-button {
   width: 100%;
   padding: 11px 14px;
-  border: 1px solid #2469c9;
+  border: 1px solid #087BFF;
   border-radius: 6px;
-  background: #155fc5;
+  background: #087BFF;
   color: #ffffff;
   font-weight: bold;
 }
 
 .primary-button:hover {
-  background: #2476df;
+  background: #0068DD;
 }
 
 
@@ -975,7 +1264,7 @@ small {
   display: flex;
   align-items: center;
   gap: 14px;
-  padding: 15px;
+  padding: 8px 10px;
   background: var(--surface);
   border: 1px solid var(--border);
   border-radius: 6px;
@@ -994,19 +1283,19 @@ small {
 .summary-card strong {
   display: block;
   margin-top: 4px;
-  font-size: 26px;
+  font-size: 24px;
   line-height: 1.2;
 }
 
 .progress-label {
-  margin: 20px 0 10px;
+  margin: 8px 0 6px;
   font-weight: bold;
 }
 
 .progress-track {
   height: 10px;
   border-radius: 6px;
-  background: #353b44;
+  background: #E2E8F0;
   overflow: hidden;
 }
 
@@ -1025,11 +1314,16 @@ small {
   border-bottom: 1px solid var(--border);
 }
 
+.task-list {
+  min-height: 0;
+  overflow: hidden;
+}
+
 .task-row {
   display: flex;
   align-items: center;
   gap: 12px;
-  padding: 14px 4px;
+  padding: 7px 4px;
   border-bottom: 1px solid var(--border);
 }
 
@@ -1040,8 +1334,8 @@ small {
   height: 30px;
   flex-shrink: 0;
   border-radius: 5px;
-  background: #272d35;
-  color: #a5c7f2;
+  background: #E3EFFF;
+  color: #087BFF;
 }
 
 .task-info {
@@ -1061,24 +1355,26 @@ small {
   flex-shrink: 0;
   padding: 5px 10px;
   border-radius: 5px;
-  background: #30363d;
-  color: #c9d1d9;
+  background: #F1F5F9;
+  color: #64748B;
   font-size: 11px;
   font-weight: bold;
 }
 
 .status-progress {
-  background: #193759;
-  color: #93c5fd;
+  background: #DBEAFE;
+  color: #2563EB;
 }
 
 .status-done {
-  background: #183c2b;
-  color: #86efac;
+  background: #DCFCE7;
+  color: #16A34A;
 }
 
 .schedule-button {
-  margin-top: 18px;
+  min-height: 36px;
+  margin-top: 6px;
+  margin-top: auto;
 }
 
 
@@ -1095,12 +1391,32 @@ small {
   gap: 10px;
 }
 
+.member-more {
+  width: fit-content;
+  min-height: 30px;
+  margin-top: 6px;
+  align-self: flex-start;
+}
+
+.member-modal {
+  max-height: 70vh;
+  overflow: hidden;
+}
+
+.member-modal-list {
+  max-height: calc(70vh - 70px);
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 8px;
+  overflow-y: auto;
+}
+
 .member-item {
   display: flex;
   align-items: center;
   gap: 10px;
   min-width: 0;
-  padding: 12px 8px;
+  padding: 7px 8px;
   border: 1px solid var(--border);
   border-radius: 6px;
 }
@@ -1112,8 +1428,8 @@ small {
   height: 36px;
   flex-shrink: 0;
   border-radius: 50%;
-  background: #293b50;
-  color: #93c5fd;
+  background: #E3EFFF;
+  color: #087BFF;
   font-weight: bold;
 }
 
@@ -1136,6 +1452,153 @@ small {
 .preview-note {
   display: block;
   margin-top: 12px;
+  font-size: 10px;
+}
+
+.team-selectors {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 10px;
+  margin-bottom: 14px;
+}
+
+.team-selectors label {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  color: var(--muted);
+  font-size: 12px;
+}
+
+.team-selectors select {
+  height: 38px;
+  padding: 0 9px;
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  background: #FFFFFF;
+  color: var(--text);
+}
+
+.team-summary {
+  display: grid;
+  grid-template-columns: repeat(5, minmax(0, 1fr));
+  gap: 8px;
+}
+
+.team-summary div {
+  padding: 10px;
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  background: var(--surface);
+}
+
+.team-summary span,
+.team-summary strong {
+  display: block;
+}
+
+.team-summary span {
+  color: var(--muted);
+  font-size: 11px;
+}
+
+.team-summary strong {
+  margin-top: 4px;
+  font-size: 20px;
+}
+
+.todo-text { color: #64748B; }
+.working-text { color: #2563EB; }
+.done-text { color: #16A34A; }
+.team-progress-rate { color: #087BFF; }
+
+.activity-list,
+.recent-file-list {
+  display: flex;
+  flex-direction: column;
+}
+
+.activity-row {
+  display: grid;
+  grid-template-columns: 30px minmax(0, 1fr);
+  gap: 8px;
+  padding: 10px 0;
+  border-bottom: 1px solid var(--border);
+}
+
+.activity-row:last-child {
+  border-bottom: 0;
+}
+
+.activity-icon,
+.file-icon {
+  display: grid;
+  place-items: center;
+  width: 30px;
+  height: 30px;
+  border-radius: 6px;
+  background: #E3EFFF;
+  color: #087BFF;
+  font-size: 11px;
+  font-weight: 700;
+}
+
+.activity-row div {
+  min-width: 0;
+  display: grid;
+  grid-template-columns: auto 1fr auto;
+  align-items: baseline;
+  gap: 6px;
+  overflow-wrap: anywhere;
+}
+
+.activity-row time {
+  color: var(--muted);
+  font-size: 10px;
+}
+
+.activity-row small {
+  grid-column: 2;
+}
+
+.integration-note {
+  display: block;
+  margin-top: 10px;
+  font-size: 10px;
+}
+
+.recent-file-row {
+  display: grid;
+  grid-template-columns: 30px minmax(0, 1fr) auto;
+  align-items: center;
+  gap: 10px;
+  width: 100%;
+  padding: 10px 4px;
+  border: 0;
+  border-bottom: 1px solid var(--border);
+  background: transparent;
+  color: var(--text);
+  text-align: left;
+}
+
+.recent-file-row:last-child {
+  border-bottom: 0;
+}
+
+.recent-file-row:hover {
+  background: #F8FAFC;
+}
+
+.recent-file-copy {
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  overflow-wrap: anywhere;
+}
+
+.recent-file-row time {
+  color: var(--muted);
   font-size: 10px;
 }
 
@@ -1177,7 +1640,7 @@ small {
 .left-panel,
 .center-panel {
   scrollbar-width: thin;
-  scrollbar-color: #424a55 transparent;
+  scrollbar-color: #CBD5E1 transparent;
 }
 
 
@@ -1224,12 +1687,19 @@ small {
   }
 
   .center-panel {
+    grid-template-rows: none;
+    height: auto;
     overflow: visible;
   }
 
-  .communication-panel {
+  .right-panel {
     grid-column: 2;
     min-height: 480px;
+    height: auto;
+  }
+
+  .communication-panel {
+    min-height: 420px;
   }
 
   .home-container.communication-collapsed {
@@ -1239,6 +1709,15 @@ small {
   .communication-panel.collapsed {
     min-height: 54px;
     height: 54px;
+  }
+
+  .right-panel {
+    grid-column: auto;
+  }
+
+  .team-summary,
+  .member-modal-list {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
   }
 
   .communication-panel.collapsed .communication-header {

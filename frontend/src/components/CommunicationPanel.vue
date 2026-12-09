@@ -96,7 +96,7 @@
             placeholder="メッセージを入力..."
             aria-label="メッセージを入力"
             :disabled="!selectedProject"
-            @keydown.enter.exact.prevent="sendMessage"
+            @keydown.enter="handleMessageKeydown"
           ></textarea>
           <button
             class="send-button"
@@ -144,9 +144,39 @@
         role="tabpanel"
         aria-label="ファイル"
       >
-        <p class="empty-state">
-          ファイル一覧の取得機能はありません。コード共有画面を確認できます。
-        </p>
+        <div class="file-tabs" role="tablist" aria-label="ファイル表示切り替え">
+          <button type="button" :class="{ selected: fileView === 'project' }" @click="fileView = 'project'">
+            プロジェクトファイル
+          </button>
+          <button type="button" :class="{ selected: fileView === 'recent' }" @click="fileView = 'recent'">
+            最近編集したファイル
+          </button>
+        </div>
+
+        <template v-if="fileView === 'recent'">
+          <button
+            v-for="file in recentFiles"
+            :key="`${file.userId}-${file.id}`"
+            type="button"
+            class="recent-file-row"
+            @click="openRecentFile(file)"
+          >
+            <span class="file-icon">{{ fileIcon(file.name) }}</span>
+            <span>
+              <strong>{{ file.name }}</strong>
+              <small>{{ file.path || '個人ファイル' }}</small>
+            </span>
+          </button>
+          <p v-if="!recentFiles.length" class="empty-state">
+            最近編集したファイルはありません。
+          </p>
+        </template>
+
+        <template v-else>
+          <p class="empty-state">
+            プロジェクトごとのファイル一覧はコード共有画面で確認できます。
+          </p>
+        </template>
         <button type="button" class="files-link" @click="goToCodeSharing">
           プロジェクト一覧・コード共有を開く
         </button>
@@ -179,6 +209,10 @@ const props = defineProps({
   authorName: {
     type: String,
     default: '自分'
+  },
+  recentFiles: {
+    type: Array,
+    default: () => []
   }
 })
 
@@ -195,6 +229,7 @@ const selectedProjectId = ref('')
 const draft = ref('')
 const messageList = ref(null)
 const messagesByProject = ref({})
+const fileView = ref('project')
 
 const selectedProject = computed(() =>
   props.projects.find(
@@ -254,6 +289,35 @@ function formatTime(value) {
   }).format(new Date(value))
 }
 
+function handleMessageKeydown(event) {
+  if (event.isComposing || event.keyCode === 229) return
+  if (!event.shiftKey) {
+    event.preventDefault()
+    sendMessage()
+  }
+}
+
+function openRecentFile(file) {
+  router.push({
+    name: 'Editor',
+    query: {
+      fileId: file.id,
+      ...(file.teamId ? { teamId: file.teamId } : {}),
+      ...(file.projectId ? { projectId: file.projectId } : {})
+    }
+  })
+}
+
+function fileIcon(name) {
+  const extension = name?.split('.').pop()?.toLowerCase()
+  if (extension === 'vue') return 'V'
+  if (['js', 'ts', 'jsx', 'tsx'].includes(extension)) return 'JS'
+  if (['css', 'html'].includes(extension)) return extension.toUpperCase()
+  if (['py', 'python'].includes(extension)) return 'PY'
+  if (extension === 'json') return '{}'
+  return '·'
+}
+
 function sendMessage() {
   const text = draft.value.trim()
   const projectId = selectedProjectId.value
@@ -280,6 +344,10 @@ function goToCodeSharing() {
 
 <style scoped>
 .communication-panel {
+  --panel: #FFFFFF;
+  --border: #E2E8F0;
+  --text: #172033;
+  --muted: #64748B;
   display: flex;
   flex-direction: column;
   min-width: 0;
@@ -326,7 +394,7 @@ function goToCodeSharing() {
 
 .collapse-button:hover,
 .files-link:hover {
-  background: #242932;
+  background: #F1F5F9;
 }
 
 .tabs {
@@ -347,8 +415,8 @@ function goToCodeSharing() {
 }
 
 .tabs button.selected {
-  border-bottom-color: #2f81f7;
-  color: #79b8ff;
+  border-bottom-color: #087BFF;
+  color: #087BFF;
 }
 
 .project-selector {
@@ -367,7 +435,7 @@ function goToCodeSharing() {
   padding: 0 9px;
   border: 1px solid var(--border);
   border-radius: 4px;
-  background: #20242b;
+  background: #FFFFFF;
   color: var(--text);
 }
 
@@ -393,7 +461,7 @@ function goToCodeSharing() {
   overflow-y: auto;
   padding: 8px 12px;
   scrollbar-width: thin;
-  scrollbar-color: #424a55 transparent;
+  scrollbar-color: #CBD5E1 transparent;
 }
 
 .empty-state {
@@ -412,7 +480,7 @@ function goToCodeSharing() {
   padding: 10px;
   border: 1px solid var(--border);
   border-radius: 5px;
-  background: #20242b;
+  background: #F8FAFC;
 }
 
 .message-avatar {
@@ -422,8 +490,8 @@ function goToCodeSharing() {
   height: 30px;
   flex: 0 0 30px;
   border-radius: 50%;
-  background: #293b50;
-  color: #93c5fd;
+  background: #E3EFFF;
+  color: #087BFF;
   font-size: 12px;
   font-weight: 700;
 }
@@ -482,7 +550,7 @@ function goToCodeSharing() {
 .attach-button {
   width: 36px;
   border: 1px solid var(--border);
-  background: #20242b;
+  background: #F8FAFC;
   font-size: 18px;
 }
 
@@ -495,7 +563,7 @@ function goToCodeSharing() {
   padding: 8px;
   border: 1px solid var(--border);
   border-radius: 4px;
-  background: #20242b;
+  background: #FFFFFF;
   color: var(--text);
   font: inherit;
   font-size: 12px;
@@ -511,8 +579,9 @@ function goToCodeSharing() {
 
 .send-button {
   padding: 0 10px;
-  border: 1px solid #2469c9;
-  background: #155fc5;
+  border: 1px solid #087BFF;
+  background: #087BFF;
+  color: #FFFFFF;
   cursor: pointer;
 }
 
@@ -570,11 +639,76 @@ function goToCodeSharing() {
   gap: 12px;
 }
 
+.file-tabs {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  width: 100%;
+  gap: 6px;
+}
+
+.file-tabs button {
+  min-height: 34px;
+  border: 1px solid var(--border);
+  border-radius: 5px;
+  background: #FFFFFF;
+  color: var(--muted);
+  font-size: 11px;
+}
+
+.file-tabs button.selected {
+  border-color: #087BFF;
+  background: #E3EFFF;
+  color: #087BFF;
+}
+
+.recent-file-row {
+  display: grid;
+  grid-template-columns: 30px minmax(0, 1fr);
+  align-items: center;
+  gap: 8px;
+  width: 100%;
+  padding: 8px;
+  border: 1px solid var(--border);
+  border-radius: 5px;
+  background: #F8FAFC;
+  color: var(--text);
+  text-align: left;
+}
+
+.recent-file-row span:last-child {
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  overflow-wrap: anywhere;
+}
+
+.recent-file-row strong {
+  font-size: 12px;
+}
+
+.recent-file-row small {
+  color: var(--muted);
+  font-size: 10px;
+}
+
+.file-icon {
+  display: grid;
+  width: 30px;
+  height: 30px;
+  place-items: center;
+  border-radius: 5px;
+  background: #E3EFFF;
+  color: #087BFF;
+  font-size: 10px;
+  font-weight: 700;
+}
+
 .files-link {
   padding: 8px 10px;
   border: 1px solid var(--border);
   border-radius: 4px;
-  background: #20242b;
+  background: #FFFFFF;
   color: var(--text);
   cursor: pointer;
 }
