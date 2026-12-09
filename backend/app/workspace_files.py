@@ -111,11 +111,32 @@ class LinuxWorkspaces:
         if mode not in ('100644','100755'):raise ProviderUnavailable('Unsupported workspace mode')
         return 0o700 if mode == '100755' else 0o600
 
+    @staticmethod
+    def _ensure_directory(work_fd, parts):
+        """作業ディレクトリ配下に安全なサブディレクトリ列を作成する。既存ファイルやリンクは拒否する。"""
+        parent = os.dup(work_fd)
+        try:
+            for part in parts:
+                try:
+                    os.mkdir(part, 0o700, dir_fd=parent)
+                    os.fsync(parent)
+                except FileExistsError:
+                    pass
+                child = os.open(part, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=parent)
+                os.fchmod(child, 0o700)
+                os.close(parent)
+                parent = child
+            return parent
+        except Exception:
+            os.close(parent)
+            raise
+
     def initialize_from_snapshot(self, target, base, basis_id, files):
         self.canonical(basis_id)
         # DB IDとOS UIDを混同せず、管理側の固定対応を別々に照合する。
         if target.student_id != self.member_id or target.project_id != self.project_id:
             raise ProviderUnavailable('Workspace member or project does not match')
+        valid_path(target.folder_path)
         workspace_id = str(uuid4())
         proof = WorkspaceInitialization(basis_id, target, base, workspace_id, 1)
         if len(files) > 1000 or sum(len(body) for _, body in files.values()) > 10 * 1024 * 1024:
@@ -130,15 +151,9 @@ class LinuxWorkspaces:
                     valid_path(path)
                     if mode not in ('100644', '100755') or len(body) > 1024 * 1024:
                         raise ProviderUnavailable('Unsupported workspace entry')
-                    parent = os.dup(work)
+                    parts = path.split('/')
+                    parent = self._ensure_directory(work, parts[:-1])
                     try:
-                        parts = path.split('/')
-                        for part in parts[:-1]:
-                            try:os.mkdir(part, 0o700, dir_fd=parent)
-                            except FileExistsError:pass
-                            child = os.open(part, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=parent)
-                            os.fchmod(child, 0o700)
-                            os.close(parent);parent = child
                         fd = os.open(parts[-1], os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600, dir_fd=parent)
                         with os.fdopen(fd, 'wb') as stream:
                             stream.write(body);stream.flush()
@@ -147,6 +162,9 @@ class LinuxWorkspaces:
                         os.fsync(parent)
                         manifest[path] = [mode, hashlib.sha256(body).hexdigest()]
                     finally:os.close(parent)
+                # 2件目以降のタスク等で初期mainに対象フォルダがない場合も、空ディレクトリとして安全に準備する。
+                target_dir = self._ensure_directory(work, target.folder_path.split('/'))
+                os.close(target_dir)
                 os.fchmod(work, 0o700);os.fsync(work)
             finally:os.close(work)
             record = json.dumps({'proof': asdict(proof), 'files': manifest}, sort_keys=True).encode()
