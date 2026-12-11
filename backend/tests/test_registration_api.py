@@ -331,6 +331,9 @@ class RegistrationAPITests(unittest.TestCase):
             response
         )
 
+        self.assertIsInstance(team.get("invite_code"), str)
+        self.assertTrue(team["invite_code"])
+
         self.assertEqual(
             self.team_count(),
             before + 1,
@@ -350,6 +353,10 @@ class RegistrationAPITests(unittest.TestCase):
             stored.request_key,
             key,
         )
+        self.assertEqual(
+            stored.invite_code,
+            team["invite_code"],
+        )
 
         membership = self.db.query(
             models.TeamMember
@@ -361,6 +368,63 @@ class RegistrationAPITests(unittest.TestCase):
         self.assertEqual(
             membership.role,
             "owner",
+        )
+
+    def test_user_teams_include_invite_codes_only_for_members(self):
+        owner_response = self.request(
+            "GET",
+            "/api/teams",
+            uid="registration-owner",
+        )
+
+        self.assertEqual(
+            owner_response.status_code,
+            200,
+            owner_response.text,
+        )
+
+        owner_teams = owner_response.json()
+        owner_team = next(
+            team for team in owner_teams
+            if team["id"] == self.team_id
+        )
+        self.assertEqual(
+            owner_team["invite_code"],
+            self.team.invite_code,
+        )
+        self.assertNotIn(
+            self.other_team_id,
+            [team["id"] for team in owner_teams],
+        )
+
+        member_response = self.request(
+            "GET",
+            "/api/teams",
+            uid="registration-member",
+        )
+        self.assertEqual(
+            member_response.status_code,
+            200,
+            member_response.text,
+        )
+        self.assertEqual(
+            member_response.json()[0]["invite_code"],
+            self.team.invite_code,
+        )
+
+        outsider_response = self.request(
+            "GET",
+            "/api/teams",
+            uid="registration-outsider",
+        )
+        self.assertEqual(
+            outsider_response.status_code,
+            200,
+            outsider_response.text,
+        )
+        self.assertNotIn(
+            self.team_id,
+            [team["id"] for team in outsider_response.json()],
         )
 
     # 2. チームの重複作成防止
@@ -602,6 +666,10 @@ class RegistrationAPITests(unittest.TestCase):
             response.json()["id"],
             self.team_id,
         )
+        self.assertEqual(
+            response.json()["invite_code"],
+            self.team.invite_code,
+        )
 
         self.assertEqual(
             self.membership_count(
@@ -642,6 +710,28 @@ class RegistrationAPITests(unittest.TestCase):
         self.assertEqual(
             self.project_count(),
             projects_before,
+        )
+
+    def test_invalid_invite_code_is_rejected(self):
+        response = self.join_team(
+            invite_code="invalid-registration-invite",
+        )
+
+        self.assertEqual(
+            response.status_code,
+            404,
+            response.text,
+        )
+        self.assertEqual(
+            response.json()["detail"],
+            "Invalid invitation code.",
+        )
+        self.assertEqual(
+            self.membership_count(
+                self.team_id,
+                self.outsider_id,
+            ),
+            0,
         )
 
     # 9. 同じチームへの重複参加防止

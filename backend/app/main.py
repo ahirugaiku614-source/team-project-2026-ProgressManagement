@@ -9,7 +9,23 @@ globals().update({name: value for name, value in vars(_routes).items() if not na
 # 同じprocessで通常入口が先にimportされても、合成入口へ旧Editor APIや
 # Firebase専用の依存関数が混入しないよう、既存routeを独立したappへ登録する。
 # routeの認証・認可関数は同じものを再利用し、CORSと例外処理も引き継ぐ。
-app = FastAPI(title=_routes.app.title, version=_routes.app.version,
+from contextlib import asynccontextmanager
+import os
+from app.message_retention_scheduler import MessageRetentionScheduler
+
+
+@asynccontextmanager
+async def lifespan(_app):
+    scheduler = MessageRetentionScheduler(_routes.engine)
+    if os.environ.get('PHASE1_LEASE_BACKEND_ONLY') != '1':
+        scheduler.start()
+    try:
+        yield
+    finally:
+        scheduler.stop()
+
+
+app = FastAPI(lifespan=lifespan, title=_routes.app.title, version=_routes.app.version,
               middleware=list(_routes.app.user_middleware),
               exception_handlers=dict(_routes.app.exception_handlers))
 app.include_router(_routes.app.router)
