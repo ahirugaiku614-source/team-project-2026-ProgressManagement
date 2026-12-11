@@ -121,7 +121,7 @@ def _public_status(row, basis, *, gateway_enabled=False):
         'provisioning_state': row.state,
         'auto_connect_ready': ready,
         'editor_path': row.editor_route_path if ready else None,
-        'provisioning_reason': row.failure_code if row.state == 'FAILED' else None,
+        'provisioning_reason': row.failure_code if row.state == 'FAILED' or row.failure_code == 'PROVISIONING_RESULT_UNKNOWN' else None,
     }
 
 
@@ -129,12 +129,14 @@ class WorkspaceProvisioner:
     """作業環境の冪等な自動配備、リソース上限管理、動的ルーティング同期、復旧を行う。"""
     enabled = True
 
-    def __init__(self, driver, *, policy=None, socket_gateway=None, gateway_sync=None, clock=None):
+    def __init__(self, driver, *, policy=None, socket_gateway=None, gateway_sync=None, clock=None, asynchronous=False):
         self.driver = driver
         self.policy = policy or ProvisioningPolicy()
         self.socket_gateway = socket_gateway
         self.gateway_sync = gateway_sync
         self.clock = clock or datetime.utcnow
+        # 受付自体はDBへ永続化する。メモリのtaskが消えても未着手要求を再開できる。
+        self.asynchronous = asynchronous
 
     def _build_spec(self, basis):
         workspace_id = _canonical_uuid(basis.workspace_id)
@@ -277,7 +279,7 @@ class WorkspaceProvisioner:
                     db.rollback()
                     raise
                 row.state = 'PROVISIONING'
-                row.failure_code = None
+                row.failure_code = 'PROVISIONING_QUEUED' if self.asynchronous else None
                 row.updated_at = now
                 db.commit()
             else:
@@ -296,7 +298,7 @@ class WorkspaceProvisioner:
                     source_generation=basis.source_generation,
                     state='PROVISIONING',
                     editor_route_path=None,
-                    failure_code=None,
+                    failure_code='PROVISIONING_QUEUED' if self.asynchronous else None,
                     created_at=now,
                     updated_at=now,
                 )
@@ -309,6 +311,9 @@ class WorkspaceProvisioner:
                     if existing is not None and existing.basis_id == spec.basis_id:
                         return _public_status(existing, basis, gateway_enabled=True)
                     raise TaskReviewError('PROVISIONING_CONFLICT') from None
+
+        if self.asynchronous:
+            return _public_status(row, basis, gateway_enabled=True)
 
         try:
             runtime = self.driver.provision(spec)
@@ -358,6 +363,19 @@ class WorkspaceProvisioner:
     def reconcile_on_startup(self, db):
         """再起動時に途中のPROVISIONINGを安全にFAILED化し、READY環境の動的ルートを再同期する。"""
         now = self.clock()
+        if self.asynchronous:
+            # 起動時もDockerへ再配備しない。UNKNOWNを失敗へ推測で確定しない。
+            # READYの既存経路だけを再登録し、未完了分は永続runnerへ引き継ぐ。
+            db.query(models.WorkWorkspaceProvisioning).filter_by(state='PROVISIONING',failure_code=None).update(
+                {'failure_code':'PROVISIONING_RESULT_UNKNOWN'},synchronize_session=False)
+            ready=db.query(models.WorkWorkspaceProvisioning).filter_by(state='READY').all()
+            count=0
+            for row in ready:
+                basis=db.get(models.WorkBasis,row.basis_id)
+                if basis is not None and basis.state=='ACTIVE' and row.editor_upstream:
+                    self._sync_routes(db,row.workspace_id,row.editor_upstream);count+=1
+            db.commit()
+            return {'reconciled':count,'failed':0}
         interrupted = (
             db.query(models.WorkWorkspaceProvisioning)
             .filter(models.WorkWorkspaceProvisioning.state == 'PROVISIONING')
@@ -365,6 +383,9 @@ class WorkspaceProvisioner:
         )
         failed_count = 0
         for row in interrupted:
+            if self.asynchronous:
+                # 着手済み要求の成功/失敗は推測しない。管理workerが既存証拠を照会する。
+                continue
             row.state = 'FAILED'
             row.failure_code = 'PROVISIONING_INTERRUPTED'
             row.updated_at = now
@@ -401,7 +422,7 @@ class WorkspaceProvisioner:
         row = (db.query(models.WorkWorkspaceProvisioning)
                .filter_by(workspace_id=basis.workspace_id).first()
                if basis is not None else None)
-        if row is not None and row.state == 'PROVISIONING':
+        if row is not None and row.state == 'PROVISIONING' and not self.asynchronous:
             self._recover_provisioning(db, row, basis)
             row = db.get(models.WorkWorkspaceProvisioning, row.workspace_id, populate_existing=True)
         return _public_status(row, basis, gateway_enabled=gateway_enabled)

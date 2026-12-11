@@ -72,7 +72,7 @@ def validate_provision_request(request, now):
         'source_generation', 'issued_at', 'expires_at', 'nonce', 'authorization',
     }:
         reject()
-    if request['version'] != 1 or request['operation'] not in ('PROVISION', 'VERIFY', 'RETIRE'):
+    if request['version'] != 1 or request['operation'] not in ('PROVISION', 'VERIFY', 'RETIRE', 'LOOKUP'):
         reject()
     for name in ('workspace_id', 'basis_id', 'nonce'):
         uuid_text(request[name])
@@ -141,6 +141,14 @@ class ProvisionerRPCServer:
                 'collector_endpoint': validate_internal_socket_path(runtime.collector_endpoint),
                 'container_name': validate_container_name(runtime.container_name),
             }
+        elif op == 'LOOKUP':
+            # 実行結果不明時も、新しい配備を開始せず既存の証拠だけを読む。
+            runtime=self.executor.lookup(req)
+            payload={'workspace_id':req['workspace_id'],'ready':runtime is not None}
+            if runtime is not None:
+                payload.update(editor_upstream=validate_internal_upstream(runtime.editor_upstream),
+                    collector_endpoint=validate_internal_socket_path(runtime.collector_endpoint),
+                    container_name=validate_container_name(runtime.container_name))
         elif op == 'VERIFY':
             alive = bool(self.executor.verify_alive(req))
             payload = {'workspace_id': req['workspace_id'], 'alive': alive}
@@ -184,7 +192,8 @@ class RemoteProvisionerDriver:
         from app.submission_uds import UnixSocketTransport
         raw_frame = pack(req, self.keys.request_key, REQUEST_DOMAIN, MAX_FRAME)
         if isinstance(self.transport, UnixSocketTransport):
-            rpc_timeout = min(10, getattr(self.transport, 'max_timeout', 10))
+            max_to = getattr(self.transport, 'max_timeout', 10)
+            rpc_timeout = max_to if operation == 'PROVISION' else min(10, max_to)
             raw_reply = self.transport.exchange(
                 raw_frame, timeout=rpc_timeout, max_response=MAX_FRAME + 4,
                 distinguish_timeout=(operation == 'PROVISION'),
@@ -216,6 +225,14 @@ class RemoteProvisionerDriver:
             row.member_id, row.team_id, row.project_id, row.task_id, row.source_generation,
         )
         return reply.get('alive') is True
+
+    def lookup(self, spec):
+        reply=self._call('LOOKUP',spec.workspace_id,spec.basis_id,spec.member_id,
+            spec.team_id,spec.project_id,spec.task_id,spec.source_generation)
+        if reply.get('workspace_id')!=spec.workspace_id:raise ProviderUnavailable('Provisioning evidence mismatch')
+        if reply.get('ready') is not True:return None
+        return ProvisionedRuntime(validate_internal_upstream(reply.get('editor_upstream')),
+            validate_internal_socket_path(reply.get('collector_endpoint')),validate_container_name(reply.get('container_name')))
 
     def retire(self, row):
         self._call(

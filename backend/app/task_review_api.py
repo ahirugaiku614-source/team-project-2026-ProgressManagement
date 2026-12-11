@@ -114,8 +114,8 @@ def _get_gate_admission():
     loop = asyncio.get_running_loop()
     gate = _GATE_ASYNC_GATES.get(loop)
     if gate is None:
-        max_low = max(1, min(4, int(os.environ.get('EDITOR_GATE_MAX_CONCURRENCY', '1'))))
-        max_active = max(max_low, min(8, int(os.environ.get('EDITOR_GATE_TOTAL_CONCURRENCY', '2'))))
+        max_low = max(1, min(4, int(os.environ.get('EDITOR_GATE_MAX_CONCURRENCY', '2'))))
+        max_active = max(max_low, min(8, int(os.environ.get('EDITOR_GATE_TOTAL_CONCURRENCY', '4'))))
         gate = _PriorityAsyncGate(max_active=max_active, max_low=max_low)
         _GATE_ASYNC_GATES[loop] = gate
     return gate

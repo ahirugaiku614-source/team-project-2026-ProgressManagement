@@ -79,5 +79,6 @@ def configured_server(*, endpoint, client_uid, client_gid, ledger_path, request_
     ledger=SQLiteReplayLedger(ledger_path)
     if authorize.key in keys:reject()  # 通信認証と学生認可で同じ鍵を使わない。
     source=IsolatedRootCollector(root,target,owner_uid)
-    handler=CollectorRPCServer(RPCKeys(*keys),ledger,{target:(generation,source)},authorize)
+    handler=CollectorRPCServer(RPCKeys(*keys),ledger,{target:(generation,source)},authorize,
+        readiness_workspace_id=getattr(authorize,'workspace_id',None))
     return UDSServer(endpoint,handler,client_uid,client_gid,enabled=True)

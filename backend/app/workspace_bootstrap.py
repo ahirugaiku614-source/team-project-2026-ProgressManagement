@@ -105,6 +105,9 @@ def install_backend(app,member_resolver,settings,*,enabled=False,collectors=(),g
     """起動管理者が固定設定で呼ぶ。認証・DB依存は既存関数をそのまま使う。"""
     if enabled is not True:reject()
     lease_only=os.environ.get('PHASE1_LEASE_BACKEND_ONLY')=='1'
+    if provisioner is not None and getattr(provisioner,'enabled',False):
+        # 本番と同じ配備入口でも、HTTPは永続受付だけを行う。lease専用processは実行しない。
+        provisioner.asynchronous=True
     from fastapi import Depends,Request
     from app.db.database import get_db, SessionLocal
     from app.project_storage import get_project_storage
@@ -217,11 +220,18 @@ def install_backend(app,member_resolver,settings,*,enabled=False,collectors=(),g
                 if lock_fd is not None:
                     try:lock_fd.close()
                     except Exception:pass
-        if previous_lifespan is not None:
-            async with previous_lifespan(target_app) as state:
-                yield state
-        else:
-            yield
+        runner=None
+        if not lease_only and provisioner is not None and getattr(provisioner,'asynchronous',False):
+            from app.provisioning_jobs import ProvisioningRunner
+            runner=ProvisioningRunner(provisioner,SessionLocal);runner.start()
+        try:
+            if previous_lifespan is not None:
+                async with previous_lifespan(target_app) as state:
+                    yield state
+            else:
+                yield
+        finally:
+            if runner is not None:runner.close()
     app.router.lifespan_context=_warm_lifespan
     if collectors or collector_templates:
         from app.snapshot_runtime import configured_snapshot_provider

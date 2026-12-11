@@ -14,6 +14,8 @@ import app.models as models
 import app.schemas as schemas
 from typing import List
 import secrets
+from datetime import datetime
+from pydantic import BaseModel, ConfigDict
 from sqlalchemy.exc import SQLAlchemyError, IntegrityError
 from app.change_requests import submit_change_request, change_request_diff
 from app.change_request_reviews import decide_change_request, ReviewForbidden, ReviewNotFound
@@ -84,6 +86,42 @@ def get_or_create_current_user(
         db.refresh(user)
 
     return user
+
+class EditorLogoutInput(BaseModel):
+    model_config = ConfigDict(extra='forbid')
+
+
+@app.post('/api/editor-sessions/logout')
+def logout_editor_sessions(payload: EditorLogoutInput, response: Response,
+                           current_user: dict = Depends(verify_firebase_token),
+                           db: Session = Depends(get_db)):
+    """認証済み本人の既存Editor接続を失効させる。履歴・作業基準・ファイルは保持する。"""
+    uid = current_user.get('uid')
+    if not isinstance(uid, str) or not uid:
+        raise HTTPException(status_code=401, detail='Authenticated user required')
+    try:
+        actor = db.query(models.User).filter(models.User.firebase_uid == uid).first()
+        if actor is None:
+            raise HTTPException(status_code=404, detail='User not found')
+        now = datetime.utcnow()
+        # 本人が開いた既存Editorをまとめて失効。Cookie値やsession IDの申告を信頼しない。
+        # 既存gateは各照会でrevoked_atを確認するため、Cookie自然失効を待たない。
+        db.query(models.WorkEditingSession).filter(
+            models.WorkEditingSession.member_id == actor.id,
+            models.WorkEditingSession.revoked_at.is_(None),
+            models.WorkEditingSession.expires_at > now,
+        ).update({'revoked_at': now}, synchronize_session=False)
+        db.commit()
+    except SQLAlchemyError:
+        try:
+            db.rollback()
+        except SQLAlchemyError:
+            pass
+        raise HTTPException(status_code=503, detail={'code': 'EDITOR_LOGOUT_UNCONFIRMED'},
+                            headers={'Cache-Control': 'no-store'}) from None
+    response.headers['Cache-Control'] = 'no-store'
+    return {'state': 'REVOKED'}
+
 
 # --- タスク作成 (POST /api/tasks) ---
 @app.post("/api/tasks", response_model=schemas.TaskResponse)

@@ -1,0 +1,154 @@
+"""既存配備台帳を用いる永続ジョブ実行。HTTP/GETからDocker処理を実行しない。"""
+from contextlib import contextmanager
+import threading
+import logging
+from sqlalchemy import text
+from app import models
+from app.submissions import lock_target_readonly
+from app.provisioner_rpc import ProvisionedRuntime,validate_internal_upstream,validate_internal_socket_path,validate_container_name
+from app.submission_scope import TargetForbidden,TargetInvalid,TargetConflict
+
+QUEUED='PROVISIONING_QUEUED'
+IN_FLIGHT='PROVISIONING_IN_FLIGHT'
+UNKNOWN='PROVISIONING_RESULT_UNKNOWN'
+_local_lock=threading.Lock()
+_execution_lock=74290102
+
+class AuthorizationDenied(Exception):
+    """既存DB証拠で権限・対象の不一致を確認できた場合だけに使う。"""
+
+
+@contextmanager
+def execution_lock(db):
+    """別processも含め、遅いDocker配備は全体で一件に制限する。
+
+    PostgreSQLのsession advisory lockだけを保持し、行ロックのtransactionは
+    RPC前に終了する。HTTP認可用の行を長時間ロックしない。
+    """
+    if db.get_bind().dialect.name=='postgresql':
+        with db.get_bind().connect() as conn:
+            acquired=False
+            try:
+                acquired=bool(conn.execute(text('SELECT pg_try_advisory_lock(:key)'),{'key':_execution_lock}).scalar())
+                conn.commit()
+                yield acquired
+            except Exception:
+                # session lockはrollbackだけでは消えない。取得/応答が不明な接続を
+                # poolへ戻さず破棄し、別runnerが永久に待つことを防ぐ。
+                conn.invalidate()
+                raise
+            finally:
+                if acquired and not conn.invalidated:
+                    try:
+                        released=conn.execute(text('SELECT pg_advisory_unlock(:key)'),{'key':_execution_lock}).scalar()
+                        if released is not True:raise RuntimeError('Provisioning lock release unknown')
+                        conn.commit()
+                    except Exception:
+                        conn.invalidate()
+                        raise
+    else:
+        acquired=_local_lock.acquire(blocking=False)
+        try:yield acquired
+        finally:
+            if acquired:_local_lock.release()
+
+
+def _authorized(db,row):
+    basis=db.get(models.WorkBasis,row.basis_id,populate_existing=True)
+    actor=db.get(models.User,row.member_id,populate_existing=True)
+    if basis is None or actor is None or basis.state!='ACTIVE':raise AuthorizationDenied()
+    fields=('workspace_id','member_id','team_id','project_id','task_id','source_generation')
+    if any(getattr(row,k)!=getattr(basis,k) for k in fields):raise AuthorizationDenied()
+    # 認可対象を変更しない検査には共有ロックを使う。所属・担当などのUPDATE/DELETEは
+    # commitまで防ぎ、WebSocket認可との読取り同士の競合だけを避ける。
+    # 配備台帳の状態遷移は下の同一識別情報・状態による条件付きUPDATEで保護する。
+    target=lock_target_readonly(db,actor,row.team_id,row.project_id,row.task_id)
+    # ロック待ちの間に失効triggerが確定した場合も、先に読んだORM状態で進めない。
+    # 共有ロック版はexpire_allをしないため、基準の状態・対応を明示的に再取得する。
+    basis=db.get(models.WorkBasis,row.basis_id,populate_existing=True)
+    if basis is None or basis.state!='ACTIVE':raise AuthorizationDenied()
+    if any(getattr(row,k)!=getattr(basis,k) for k in fields):raise AuthorizationDenied()
+    if target.folder_path!=basis.folder_path:raise AuthorizationDenied()
+    revision=db.get(models.WorkWorkspaceRevision,row.workspace_id,populate_existing=True)
+    if revision is None or revision.generation!=row.source_generation:raise AuthorizationDenied()
+    return basis
+
+
+def process_one(provisioner,db,*,stop_requested=lambda:False):
+    """一件だけ進める。着手後の例外や応答喪失ではPROVISIONを再送しない。"""
+    with execution_lock(db) as acquired:
+        if not acquired or stop_requested():return False
+        rows=db.query(models.WorkWorkspaceProvisioning).filter_by(state='PROVISIONING')
+        row=rows.filter_by(failure_code=QUEUED).order_by(models.WorkWorkspaceProvisioning.created_at).first()
+        if row is None:
+            row=rows.filter(models.WorkWorkspaceProvisioning.failure_code.in_((IN_FLIGHT,UNKNOWN))).order_by(models.WorkWorkspaceProvisioning.updated_at).first()
+        if row is None:return False
+        workspace=row.workspace_id;phase=row.failure_code
+        identity={k:getattr(row,k) for k in ('workspace_id','basis_id','member_id','team_id','project_id','task_id','source_generation')}
+        try:
+            basis=_authorized(db,row);spec=provisioner._build_spec(basis)
+        except (AuthorizationDenied,TargetForbidden,TargetInvalid,TargetConflict):
+            db.rollback()
+            if phase==QUEUED:
+                db.query(models.WorkWorkspaceProvisioning).filter_by(**identity,state='PROVISIONING',failure_code=QUEUED).update({'state':'FAILED','failure_code':'PROVISIONING_AUTHORIZATION_REVOKED'},synchronize_session=False)
+                db.commit()
+            else:
+                db.query(models.WorkWorkspaceProvisioning).filter_by(**identity,state='PROVISIONING',failure_code=phase).update(
+                    {'failure_code':UNKNOWN,'updated_at':provisioner.clock()},synchronize_session=False)
+                db.commit()
+            return False
+        if phase==QUEUED:
+            if stop_requested():db.rollback();return False
+            changed=db.query(models.WorkWorkspaceProvisioning).filter_by(**identity,state='PROVISIONING',failure_code=QUEUED).update({'failure_code':IN_FLIGHT,'updated_at':provisioner.clock()},synchronize_session=False)
+            db.commit()  # 応答喪失時も、次回はIN_FLIGHTの読取り照合だけになる。
+            if changed!=1:return False
+        else:
+            db.commit()
+        try:
+            if stop_requested():return False
+            if phase==QUEUED:
+                runtime=provisioner.driver.provision(spec)
+            else:
+                lookup=getattr(provisioner.driver,'lookup',None)
+                runtime=lookup(spec) if lookup else None
+            if runtime is None:raise ValueError('Provisioning evidence unavailable')
+            if not isinstance(runtime,ProvisionedRuntime):raise ValueError('Invalid runtime evidence')
+            validate_internal_upstream(runtime.editor_upstream)
+            validate_internal_socket_path(runtime.collector_endpoint)
+            validate_container_name(runtime.container_name)
+            db.expire_all();row=db.get(models.WorkWorkspaceProvisioning,workspace,populate_existing=True)
+            basis=_authorized(db,row)
+            binding={k:getattr(spec,k) for k in ('workspace_id','basis_id','member_id','team_id','project_id','task_id','source_generation')}
+            if any(getattr(row,k)!=v for k,v in binding.items()):raise AuthorizationDenied()
+            # 終了/別処理の確定結果を、古いORM状態で上書きしない。
+            changed=db.query(models.WorkWorkspaceProvisioning).filter_by(**binding,state='PROVISIONING',failure_code=IN_FLIGHT if phase==QUEUED else phase).update({
+                'state':'READY','failure_code':None,'editor_route_path':spec.editor_route_path,
+                'editor_upstream':runtime.editor_upstream,'collector_endpoint':runtime.collector_endpoint,
+                'container_name':runtime.container_name,'ready_at':provisioner.clock(),'updated_at':provisioner.clock()},synchronize_session=False)
+            db.commit()
+            if changed==1:provisioner._sync_routes(db,workspace,runtime.editor_upstream)
+            return changed==1
+        except Exception:
+            db.rollback()
+            db.query(models.WorkWorkspaceProvisioning).filter_by(**identity,state='PROVISIONING',failure_code=IN_FLIGHT if phase==QUEUED else phase).update({'failure_code':UNKNOWN,'updated_at':provisioner.clock()},synchronize_session=False)
+            db.commit()
+            return False
+
+
+class ProvisioningRunner:
+    """threadは実行器だけ。要求の所有権・状態は既存DBに保持する。"""
+    def __init__(self,provisioner,session_factory):
+        self.provisioner=provisioner;self.session_factory=session_factory;self.stop=threading.Event()
+        self.thread=threading.Thread(target=self.run,name='durable-provisioning',daemon=True)
+    def run(self):
+        while not self.stop.is_set():
+            try:
+                with self.session_factory() as db:process_one(self.provisioner,db,stop_requested=self.stop.is_set)
+            except Exception as error:
+                # 生例外・認証情報は出力せず、永続台帳を成功/失敗へ推測で書き換えない。
+                logging.getLogger(__name__).warning('配備ジョブの確認を保留しました (%s)',type(error).__name__)
+            self.stop.wait(1)
+    def start(self):self.thread.start()
+    def close(self):
+        self.stop.set();self.thread.join(timeout=1)
+        # 実行中のRPCを再送しない。process終了時もIN_FLIGHTを保持する。

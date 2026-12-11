@@ -305,8 +305,15 @@ class AutoWorkspaceProvisioningTests(unittest.TestCase):
                     'nginx_conf_out': str(nginx_conf),
                     'gateway_container': 'phase1-e2e-gateway',
                     'member_uids': {'2': 2002},
+                    'collector_image': 'collector-fixed',
+                    'collector_root': str(root/'collectors'),
+                    'default_collector_keys_dir': str(root/'keys'),
+                    'default_task_folder_template': 'assignments/task-{task_id}',
+                    'readiness_client_container': 'phase1-e2e-backend',
                     'editor_auth_mode': 'none',
                 }, runner=fake_runner)
+                # Dockerそのものが合成の設定生成試験。readinessの実HTTP/UDSは専用結合試験へ分離する。
+                executor._await_readiness=lambda request,runtime:commands.append(['fixture-readiness',executor._binding(request)])
 
                 keys = RPCKeys(secrets.token_bytes(32), secrets.token_bytes(32))
                 auth_key = secrets.token_bytes(32)

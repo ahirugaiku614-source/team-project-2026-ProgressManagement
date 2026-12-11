@@ -283,9 +283,7 @@ import { ref, computed, onMounted } from "vue";
 import { getCurrentUser, getTeams, getProjects, getTasks, filterMyTasks, calculateProgress, STATUS_LABELS, STATUS_COLORS } from "../services/taskApi";
 import { buildCodeSharingEditorRoute } from "../services/editorNavigation.mjs";
 import { useRouter } from "vue-router";
-import { signOut } from "firebase/auth";
-
-import { auth } from "../firebase";
+import { logoutCurrentUser } from "../services/logout";
 import CommunicationPanel from "./CommunicationPanel.vue";
 
 const router = useRouter();
@@ -425,8 +423,8 @@ async function handleLogout() {
 
   try {
 
-    // Firebaseからログアウト
-    await signOut(auth);
+    // 本人のEditor接続の失効確定後にFirebaseからログアウトする。
+    await logoutCurrentUser();
 
     // ログイン画面へ移動
     await router.replace("/login");
@@ -436,7 +434,7 @@ async function handleLogout() {
     // 認証の生エラーをログへ出さず、固定メッセージだけを利用者に表示する。
 
     window.alert(
-      "ログアウトに失敗しました。もう一度お試しください。"
+      "編集接続の失効またはログアウトを確認できません。完了扱いにせず、接続状態を確認してください。"
     );
 
   } finally {
