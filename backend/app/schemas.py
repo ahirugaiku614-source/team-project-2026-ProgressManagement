@@ -78,6 +78,71 @@ class ProjectResponse(BaseModel):
         from_attributes = True
 
 
+class ChatMessageCreate(BaseModel):
+    model_config = ConfigDict(extra="forbid", str_strip_whitespace=True)
+    message: str = Field(min_length=1, max_length=2000)
+
+    @field_validator("message")
+    @classmethod
+    def validate_message(cls, value):
+        value.encode("utf-8")
+        if any((ord(c) < 32 and c not in "\n\r\t") or ord(c) == 127 for c in value):
+            raise ValueError("Control characters are not allowed")
+        return value
+
+
+class ChatMessageResponse(BaseModel):
+    model_config = ConfigDict(from_attributes=True)
+    id: int
+    project_id: int
+    user_id: int
+    sender_name: Optional[str] = None
+    message: str
+    created_at: datetime
+    updated_at: datetime
+
+
+class DirectConversationCreate(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    target_user_id: int = Field(gt=0)
+
+
+class DirectConversationResponse(BaseModel):
+    id: int
+    team_id: int
+    user1_id: int
+    user2_id: int
+    created_at: datetime
+    other_user_name: Optional[str] = None
+    other_user_email: EmailStr
+    latest_message: Optional[str] = None
+    latest_message_at: Optional[datetime] = None
+
+
+class DirectMessageCreate(BaseModel):
+    model_config = ConfigDict(extra="forbid", str_strip_whitespace=True)
+    message: str = Field(min_length=1, max_length=2000)
+
+    @field_validator("message")
+    @classmethod
+    def validate_message(cls, value):
+        value.encode("utf-8")
+        if any((ord(c) < 32 and c not in "\n\r\t") or ord(c) == 127 for c in value):
+            raise ValueError("Control characters are not allowed")
+        return value
+
+
+class DirectMessageResponse(BaseModel):
+    model_config = ConfigDict(from_attributes=True)
+    id: int
+    conversation_id: int
+    sender_id: int
+    sender_name: Optional[str] = None
+    message: str
+    created_at: datetime
+    updated_at: datetime
+
+
 class ProjectRepositoryState(BaseModel):
     project_id: int
     repository_state: Literal["missing", "ready", "incomplete"]

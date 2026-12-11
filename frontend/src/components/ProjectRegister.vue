@@ -294,8 +294,8 @@ import {
 
 import { useRouter, useRoute } from 'vue-router'
 import { onAuthStateChanged } from 'firebase/auth'
-import { auth } from '../firebase'
 import { logoutCurrentUser } from '../services/logout'
+import { auth } from '../firebase'
 
 import {
   apiRequest
@@ -730,16 +730,26 @@ async function joinExistingTeam(session) {
       throw new Error('招待コードを入力してください。')
     }
 
-    team = await apiRequest(
-      '/api/teams/join',
-      {
-        method: 'POST',
-        body: JSON.stringify({
-          invite_code: inviteCode.value.trim()
-        })
-      },
-      session.user
-    )
+    try {
+      team = await apiRequest(
+        '/api/teams/join',
+        {
+          method: 'POST',
+          body: JSON.stringify({
+            invite_code: inviteCode.value.trim()
+          })
+        },
+        session.user
+      )
+    } catch (error) {
+      if (error?.status === 404) {
+        throw new Error('招待コードが見つかりません。入力内容を確認してください。')
+      }
+      if (error?.status === 409) {
+        throw new Error('すでにこのチームに参加しています。')
+      }
+      throw error
+    }
   }
 
   assertSession(session)

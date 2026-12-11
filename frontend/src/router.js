@@ -14,6 +14,7 @@ import ProjectRegister from './components/ProjectRegister.vue'
 import {
   checkUserHasProjects,
   clearProjectStatusCache,
+  getUserTeams,
   inspectRegistration
 } from './services/projectSetup'
 
@@ -208,6 +209,21 @@ router.beforeEach(async (to) => {
       }
 
       return true
+    }
+
+    // チーム未所属ユーザーにもHomeから作成画面への導線を提供する
+    if (!hasProjects && to.name === 'Home') {
+      const teams = await getUserTeams(checkingUser)
+
+      if (authChanged()) {
+        return auth.currentUser
+          ? { name: 'Home' }
+          : { name: 'Login' }
+      }
+
+      if (teams.length === 0) {
+        return true
+      }
     }
 
     // プロジェクト登録済み

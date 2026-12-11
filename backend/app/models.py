@@ -97,6 +97,72 @@ class Project(Base):
     team = relationship("Team", back_populates="projects")
     creator = relationship("User", foreign_keys=[created_by])
     change_requests = relationship("ChangeRequest", back_populates="project")
+    chat_messages = relationship("ChatMessage", back_populates="project")
+
+
+class ChatMessage(Base):
+    __tablename__ = "chat_messages"
+    __table_args__ = (
+        CheckConstraint("length(message) BETWEEN 1 AND 2000", name="ck_chat_message_length"),
+        Index("ix_chat_messages_project_created", "project_id", "created_at", "id"),
+        {"info": {"requires_explicit_migration": True}},
+    )
+
+    id = Column(Integer, primary_key=True)
+    project_id = Column(Integer, ForeignKey("projects.id", ondelete="RESTRICT"), nullable=False)
+    user_id = Column(Integer, ForeignKey("users.id", ondelete="RESTRICT"), nullable=False)
+    message = Column(Text, nullable=False)
+    created_at = Column(DateTime, nullable=False, default=datetime.utcnow)
+    updated_at = Column(DateTime, nullable=False, default=datetime.utcnow, onupdate=datetime.utcnow)
+
+    project = relationship("Project", back_populates="chat_messages")
+    sender = relationship("User")
+
+
+class DirectConversation(Base):
+    __tablename__ = "direct_conversations"
+    __table_args__ = (
+        UniqueConstraint("team_id", "user1_id", "user2_id", name="uq_direct_conversation_members"),
+        CheckConstraint("user1_id < user2_id", name="ck_direct_conversation_user_order"),
+        Index("ix_direct_conversations_team_id", "team_id"),
+        Index("ix_direct_conversations_user1_id", "user1_id"),
+        Index("ix_direct_conversations_user2_id", "user2_id"),
+        {"info": {"requires_explicit_migration": True}},
+    )
+
+    id = Column(Integer, primary_key=True)
+    team_id = Column(Integer, ForeignKey("teams.id", ondelete="RESTRICT"), nullable=False)
+    user1_id = Column(Integer, ForeignKey("users.id", ondelete="RESTRICT"), nullable=False)
+    user2_id = Column(Integer, ForeignKey("users.id", ondelete="RESTRICT"), nullable=False)
+    created_at = Column(DateTime, nullable=False, default=datetime.utcnow)
+
+    user1 = relationship("User", foreign_keys=[user1_id])
+    user2 = relationship("User", foreign_keys=[user2_id])
+    messages = relationship("DirectMessage", back_populates="conversation")
+
+
+class DirectMessage(Base):
+    __tablename__ = "direct_messages"
+    __table_args__ = (
+        CheckConstraint(
+            "length(message) BETWEEN 1 AND 2000 AND length(trim(message)) > 0",
+            name="ck_direct_message_content",
+        ),
+        Index("ix_direct_messages_conversation_created", "conversation_id", "created_at", "id"),
+        {"info": {"requires_explicit_migration": True}},
+    )
+
+    id = Column(Integer, primary_key=True)
+    conversation_id = Column(
+        Integer, ForeignKey("direct_conversations.id", ondelete="RESTRICT"), nullable=False
+    )
+    sender_id = Column(Integer, ForeignKey("users.id", ondelete="RESTRICT"), nullable=False)
+    message = Column(Text, nullable=False)
+    created_at = Column(DateTime, nullable=False, default=datetime.utcnow)
+    updated_at = Column(DateTime, nullable=False, default=datetime.utcnow, onupdate=datetime.utcnow)
+
+    conversation = relationship("DirectConversation", back_populates="messages")
+    sender = relationship("User")
 
 
 class ChangeRequest(Base):

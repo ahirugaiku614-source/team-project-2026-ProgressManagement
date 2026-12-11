@@ -61,6 +61,10 @@ def test_engine():
     return engine
 
 
+# Pytest would otherwise collect this factory and leave its isolated schema behind.
+test_engine.__test__ = False
+
+
 def close_test_engine(engine):
     schema = getattr(engine, "project_test_schema", None)
     if schema:
@@ -408,8 +412,16 @@ class AdditiveSchemaTests(unittest.TestCase):
     def test_create_all_preserves_existing_data_and_is_repeatable(self):
         engine = test_engine()
         self.addCleanup(close_test_engine, engine)
-        legacy_tables = [t for t in models.Base.metadata.sorted_tables
-                         if t.name not in ("projects", "change_requests", "change_request_reviews", "change_request_integrations")]
+        legacy_tables = [
+            table for table in models.Base.metadata.sorted_tables
+            if table.name not in (
+                "projects",
+                "change_requests",
+                "change_request_reviews",
+                "change_request_integrations",
+            )
+            and not table.info.get("requires_explicit_migration", False)
+        ]
         models.Base.metadata.create_all(engine, tables=legacy_tables)
         with sessionmaker(bind=engine)() as db:
             user = models.User(firebase_uid="existing", email="existing@example.com")

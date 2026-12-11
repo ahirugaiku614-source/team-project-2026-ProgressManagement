@@ -5,9 +5,7 @@
     <aside class="left-panel">
 
       <div class="top-buttons">
-        <button class="date-button">
-          本日：{{ todayLabel }}
-        </button>
+        <button class="date-button">{{ todayDate }}</button>
         <button class="other-button">
           その他
         </button>
@@ -137,53 +135,129 @@
                 <p>このプロジェクトに参加しているメンバー</p>
               </div>
 
+              <label class="team-selector">
+                <span>TEAM</span>
+                <select
+                  :value="selectedTeamId || ''"
+                  :disabled="isLoadingMembers || !teamOptions.length"
+                  @change="loadTeamMembers(Number($event.target.value))"
+                >
+                  <option v-if="!teamOptions.length" value="">所属チームがありません</option>
+                  <option v-for="team in teamOptions" :key="team.id" :value="team.id">
+                    {{ team.name }}
+                  </option>
+                </select>
+              </label>
+
               <span class="member-count">
-                {{ members.length }} 人
+                {{ isLoadingMembers ? "..." : `${members.length} 人` }}
               </span>
             </div>
 
+            <p v-if="isLoadingMembers" class="member-message">
+              メンバー情報を読み込んでいます...
+            </p>
+
+            <p v-else-if="memberError" class="member-message member-error" role="alert">
+              {{ memberError }}
+            </p>
+
+            <button v-if="memberError" type="button" @click="loadTeamMembers()" :disabled="isLoadingMembers">&#20877;&#35501;&#12415;&#36796;&#12415;</button>
 
             <!-- メンバー表示 -->
             <div class="member-list">
 
-              <div
-                v-for="member in members"
-                :key="member.id"
-                class="member-item"
-              >
+              <template v-if="!isLoadingMembers && !memberError">
+                <div
+                  v-for="member in members"
+                  :key="member.user_id"
+                  class="member-item"
+                >
+
+                  <div
+                    class="member-avatar"
+                    :style="{ backgroundColor: member.color }"
+                  >
+                    {{ member.name.charAt(0) }}
+                  </div>
+
+                  <div class="member-info">
+                    <strong>{{ member.name }}</strong>
+                    <span>{{ member.role }}</span>
+                  </div>
+
+                </div>
 
                 <div
-                  class="member-avatar"
-                  :style="{ backgroundColor: member.color }"
+                  v-if="members.length === 0"
+                  class="empty-members"
                 >
-                  {{ member.name.charAt(0) }}
+                  {{ selectedTeamId ? 'まだメンバーが登録されていません。' : '所属しているチームがありません。' }}
                 </div>
-
-                <div class="member-info">
-                  <strong>{{ member.name }}</strong>
-                  <span>{{ member.role }}</span>
-                </div>
-
-              </div>
-
-              <div
-                v-if="members.length === 0"
-                class="empty-members"
-              >
-                まだメンバーが登録されていません。
-              </div>
+              </template>
 
             </div>
 
+            <div
+              v-if="teamListStatus === 'success' && selectedTeam"
+              class="invite-code-card"
+            >
+              <div class="invite-code-heading">
+                <strong>{{ selectedTeam.name }} の招待コード</strong>
+                <p>このコードを共有すると、他のユーザーがチームに参加できます。</p>
+              </div>
+
+              <div
+                v-if="typeof selectedTeam.invite_code === 'string' && selectedTeam.invite_code.trim()"
+                class="invite-code-row"
+              >
+                <code>{{ selectedTeam.invite_code }}</code>
+                <button
+                  type="button"
+                  class="invite-copy-button"
+                  :disabled="isCopyingInviteCode"
+                  @click="copySelectedInviteCode"
+                >
+                  {{ isCopyingInviteCode ? 'コピー中...' : 'コピー' }}
+                </button>
+              </div>
+              <p v-else class="invite-code-error" role="alert">
+                招待コードを取得できませんでした。チーム情報を再読み込みしてください。
+              </p>
+
+              <p
+                v-if="inviteCodeNotice"
+                class="invite-code-notice"
+                :class="{ 'invite-code-error': inviteCodeNoticeIsError }"
+                :role="inviteCodeNoticeIsError ? 'alert' : 'status'"
+              >
+                {{ inviteCodeNotice }}
+              </p>
+            </div>
+
+            <button
+              v-if="teamListStatus === 'success' && teamOptions.length === 0"
+              class="add-member-button"
+              type="button"
+              :disabled="isJoiningTeam"
+              @click="goToRegistration"
+            >
+              <span class="plus-icon">＋</span>
+              チームを作成
+            </button>
 
             <!-- メンバー追加 -->
             <button
               class="add-member-button"
-              @click="addMember"
+              @click="joinTeam"
+              :disabled="isLoadingMembers || isJoiningTeam"
             >
               <span class="plus-icon">＋</span>
-              メンバーを追加
+              {{ isJoiningTeam ? '参加処理中...' : '招待コードでチームに参加' }}
             </button>
+            <p v-if="memberNotice" class="member-message">
+              {{ memberNotice }}
+            </p>
 
           </div>
 
@@ -272,28 +346,36 @@
 
 
     <!-- 右側のコミュニケーション欄 -->
-    <CommunicationPanel />
+    <ProjectChat
+      :team-id="selectedTeamId"
+      :project-id="selectedProjectId"
+      :projects="projects"
+      :members="members"
+      :current-user-id="currentUserId"
+      @project-change="selectProject"
+    />
 
   </div>
 </template>
 
 
 <script setup>
-import { ref, computed, onMounted } from "vue";
+import { computed, onMounted, ref } from "vue";
+import { useRouter } from "vue-router";
 import { getCurrentUser, getTeams, getProjects, getTasks, filterMyTasks, calculateProgress, STATUS_LABELS, STATUS_COLORS } from "../services/taskApi";
 import { buildCodeSharingEditorRoute } from "../services/editorNavigation.mjs";
-import { useRouter } from "vue-router";
 import { logoutCurrentUser } from "../services/logout";
-import CommunicationPanel from "./CommunicationPanel.vue";
+
+import { auth } from "../firebase";
+import { apiRequest } from "../services/api";
+import { registrationStorageKey } from "../services/projectSetup";
+import ProjectChat from "./ProjectChat.vue";
 
 const router = useRouter();
 
 const myTasks = ref([]);
 const taskLoading = ref(false);
 const taskError = ref("");
-const todayLabel = computed(() => new Intl.DateTimeFormat("ja-JP", {
-  month: "long", day: "numeric", weekday: "long"
-}).format(new Date()));
 const myProgress = computed(() => calculateProgress(myTasks.value));
 const nearestTask = computed(() => myTasks.value
   .filter(t => t.status !== "DONE" && t.due_date)
@@ -335,41 +417,236 @@ async function loadMyTasks() {
   }
 }
 onMounted(loadMyTasks);
+const today = new Date();
+const dateParts = new Intl.DateTimeFormat('en-US', { timeZone: 'Asia/Tokyo', month: 'numeric', day: 'numeric', weekday: 'long' }).formatToParts(today);
+const month = dateParts.find(part => part.type === 'month').value;
+const day = dateParts.find(part => part.type === 'day').value;
+const weekdayNames = { Sunday: '\u65e5\u66dc\u65e5', Monday: '\u6708\u66dc\u65e5', Tuesday: '\u706b\u66dc\u65e5', Wednesday: '\u6c34\u66dc\u65e5', Thursday: '\u6728\u66dc\u65e5', Friday: '\u91d1\u66dc\u65e5', Saturday: '\u571f\u66dc\u65e5' };
+const weekday = dateParts.find(part => part.type === 'weekday').value;
+const todayDate = ref('\u672c\u65e5\uff1a' + month + '\u6708' + day + '\u65e5' + weekdayNames[weekday]);
+
+
+
 
 
 // =========================
 // プロジェクト情報
 // =========================
 
-const projectName = ref("画面表示エラーの解決方法");
+const projectName = ref("");
 
-const lastEdited = ref("2026年11月9日");
+const lastEdited = ref("Not available");
 
 
 // =========================
 // メンバー情報
 // =========================
 
-const members = ref([
-  {
-    id: 1,
-    name: "伊藤",
-    role: "管理者",
-    color: "#2563eb"
-  },
-  {
-    id: 2,
-    name: "田中",
-    role: "メンバー",
-    color: "#0d9488"
-  },
-  {
-    id: 3,
-    name: "佐藤",
-    role: "メンバー",
-    color: "#9333ea"
+
+const members = ref([]);
+const currentUserId = ref(null);
+const teamOptions = ref([]);
+const projects = ref([]);
+const selectedProjectId = ref(null);
+const selectedTeamId = ref(null);
+const isLoadingMembers = ref(false);
+const isJoiningTeam = ref(false);
+const teamListStatus = ref("idle");
+const inviteCodeNotice = ref("");
+const inviteCodeNoticeIsError = ref(false);
+const isCopyingInviteCode = ref(false);
+const memberError = ref("");
+const memberNotice = ref("");
+const selectedTeam = computed(() =>
+  teamOptions.value.find(team => team.id === selectedTeamId.value) || null
+);
+
+function getSavedSelection() {
+  const user = auth.currentUser;
+  if (!user) return null;
+
+  try {
+    const raw = localStorage.getItem(`${registrationStorageKey(user)}:selected-project`);
+    if (!raw) return null;
+
+    const selection = JSON.parse(raw);
+    if (Number.isSafeInteger(selection?.team_id) && selection.team_id > 0) {
+      return selection;
+    }
+
+    console.warn("Saved project selection has no valid team id; using the first available team.");
+  } catch (error) {
+    // 保存していた選択を読めない場合も、現在所属するチームから選ぶ。
   }
-]);
+
+  return null;
+}
+
+async function copyTextToClipboard(text) {
+  if (window.isSecureContext && typeof navigator.clipboard?.writeText === "function") {
+    await navigator.clipboard.writeText(text);
+    return;
+  }
+
+  if (typeof document.execCommand !== "function") {
+    throw new Error("This browser does not support clipboard copying.");
+  }
+
+  const textarea = document.createElement("textarea");
+  textarea.value = text;
+  textarea.setAttribute("readonly", "");
+  textarea.style.position = "fixed";
+  textarea.style.opacity = "0";
+  document.body.appendChild(textarea);
+
+  try {
+    textarea.select();
+    if (!document.execCommand("copy")) {
+      throw new Error("Clipboard copy was rejected.");
+    }
+  } finally {
+    textarea.remove();
+  }
+}
+
+async function copySelectedInviteCode() {
+  if (isCopyingInviteCode.value) return;
+
+  const team = selectedTeam.value;
+  const code = typeof team?.invite_code === "string" ? team.invite_code.trim() : "";
+  if (!team || !code) {
+    inviteCodeNotice.value = "招待コードを取得できませんでした。チーム情報を再読み込みしてください。";
+    inviteCodeNoticeIsError.value = true;
+    return;
+  }
+
+  const teamId = team.id;
+  isCopyingInviteCode.value = true;
+  inviteCodeNotice.value = "";
+  inviteCodeNoticeIsError.value = false;
+
+  try {
+    await copyTextToClipboard(code);
+    if (selectedTeamId.value === teamId) {
+      inviteCodeNotice.value = "コピーしました";
+    }
+  } catch {
+    if (selectedTeamId.value === teamId) {
+      inviteCodeNotice.value = "招待コードをコピーできませんでした。ブラウザーのクリップボード権限を確認してください。";
+      inviteCodeNoticeIsError.value = true;
+    }
+  } finally {
+    isCopyingInviteCode.value = false;
+  }
+}
+
+async function loadTeamMembers(preferredTeamId = null, preferredProjectId = null) {
+  isLoadingMembers.value = true;
+  teamListStatus.value = "loading";
+  memberError.value = "";
+  memberNotice.value = "";
+  inviteCodeNotice.value = "";
+  inviteCodeNoticeIsError.value = false;
+  members.value = [];
+  projects.value = [];
+  selectedProjectId.value = null;
+  selectedTeamId.value = null;
+
+  try {
+    currentUserId.value = (await apiRequest("/api/me")).id;
+    const teams = await apiRequest("/api/teams");
+    if (!Array.isArray(teams)) {
+      throw new Error("Invalid team list response.");
+    }
+
+    teamOptions.value = teams;
+    teamListStatus.value = "success";
+    const orderedTeams = [...teams].sort((left, right) => left.id - right.id);
+    const team = orderedTeams.find(item => item.id === preferredTeamId) || orderedTeams[0];
+    if (!team) {
+      selectedTeamId.value = null;
+      members.value = [];
+      return true;
+    }
+
+    selectedTeamId.value = team.id;
+    const teamMembers = await apiRequest(`/api/teams/${team.id}/members`);
+    if (!Array.isArray(teamMembers)) {
+      throw new Error("Invalid team member list response.");
+    }
+
+    const avatarColors = ["#2563eb", "#0d9488", "#9333ea", "#ea580c"];
+    members.value = teamMembers.map((member, index) => {
+      const name = member.name || member.email || "Unknown member";
+      const roleLabels = { owner: "Owner", member: "Member" };
+      return {
+        user_id: member.user_id,
+        email: member.email,
+        name,
+        role: roleLabels[member.role] || member.role,
+        color: avatarColors[index % avatarColors.length]
+      };
+    });
+    const teamProjects = await apiRequest(`/api/teams/${team.id}/projects`);
+    projects.value = Array.isArray(teamProjects) ? teamProjects : [];
+    if (projects.value.some(project => project.id === preferredProjectId)) {
+      selectedProjectId.value = preferredProjectId;
+    } else {
+      selectedProjectId.value = projects.value[0]?.id ?? null;
+    }
+    projectName.value = projects.value.find(project => project.id === selectedProjectId.value)?.name || "プロジェクトがありません";
+    return true;
+  } catch (error) {
+    selectedTeamId.value = null;
+    teamOptions.value = [];
+    teamListStatus.value = "error";
+    members.value = [];
+    projects.value = [];
+    selectedProjectId.value = null;
+    memberError.value = error instanceof Error
+      ? error.message
+      : "Unable to load team members.";
+    return false;
+  } finally {
+    isLoadingMembers.value = false;
+  }
+}
+
+function selectProject(projectId) {
+  selectedProjectId.value = projects.value.some(project => project.id === projectId) ? projectId : null;
+  const project = projects.value.find(item => item.id === selectedProjectId.value);
+  if (project) projectName.value = project.name;
+}
+
+async function joinTeam() {
+  const inviteCode = window.prompt("チームの招待コードを入力してください");
+  if (!inviteCode || !inviteCode.trim()) return;
+
+  isJoiningTeam.value = true;
+  memberError.value = "";
+  memberNotice.value = "";
+  try {
+    currentUserId.value = (await apiRequest("/api/me")).id;
+    const team = await apiRequest("/api/teams/join", {
+      method: "POST",
+      body: JSON.stringify({ invite_code: inviteCode.trim() })
+    });
+    if (await loadTeamMembers(team.id)) {
+      memberNotice.value = `${team.name} に参加しました。`;
+    }
+  } catch (error) {
+    memberError.value = error instanceof Error
+      ? error.message
+      : "Unable to join the team.";
+  } finally {
+    isJoiningTeam.value = false;
+  }
+}
+
+onMounted(() => {
+  const saved = getSavedSelection();
+  loadTeamMembers(saved?.team_id, saved?.project_id);
+});
 
 
 // =========================
@@ -393,7 +670,7 @@ function goToSchedule() {
 }
 
 
-// エディタ画面（コード共有・code-server導線）へ移動
+// エディタ画面へ移動
 function goToEditor() {
   router.push(buildCodeSharingEditorRoute(myTasks.value, nearestTask.value));
 }
@@ -412,7 +689,7 @@ async function handleLogout() {
 
   // ログアウト確認
   const confirmLogout = window.confirm(
-    "ログアウトしますか？"
+    "Log out?",
   );
 
   if (!confirmLogout) {
@@ -423,7 +700,7 @@ async function handleLogout() {
 
   try {
 
-    // 本人のEditor接続の失効確定後にFirebaseからログアウトする。
+    // Firebaseからログアウト
     await logoutCurrentUser();
 
     // ログイン画面へ移動
@@ -434,7 +711,7 @@ async function handleLogout() {
     // 認証の生エラーをログへ出さず、固定メッセージだけを利用者に表示する。
 
     window.alert(
-      "編集接続の失効またはログアウトを確認できません。完了扱いにせず、接続状態を確認してください。"
+      "Logout failed. Please try again.",
     );
 
   } finally {
@@ -445,48 +722,6 @@ async function handleLogout() {
 }
 
 
-// =========================
-// メンバー追加機能
-// =========================
-
-function addMember() {
-
-  const name = window.prompt(
-    "追加するメンバーの名前を入力してください"
-  );
-
-  // キャンセル・空欄の場合
-  if (!name || !name.trim()) {
-    return;
-  }
-
-  const trimmedName = name.trim();
-
-  // 同じ名前の重複登録を防止
-  const exists = members.value.some(
-    member => member.name === trimmedName
-  );
-
-  if (exists) {
-    window.alert(
-      "このメンバーはすでに登録されています。"
-    );
-    return;
-  }
-
-  // メンバーを追加
-  members.value.push({
-    id: Date.now(),
-    name: trimmedName,
-    role: "メンバー",
-    color: "#2563eb"
-  });
-
-  window.alert(
-    trimmedName + " さんをメンバーに追加しました。"
-  );
-
-}
 </script>
 
 
@@ -945,6 +1180,88 @@ button:hover {
   font-size: 11px;
 }
 
+.team-selector {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  min-width: 110px;
+  color: #94a3b8;
+  font-size: 10px;
+  font-weight: 700;
+}
+
+.team-selector select {
+  max-width: 160px;
+  padding: 6px;
+  border: 1px solid #cbd5e1;
+  border-radius: 6px;
+  background: white;
+  color: #334155;
+  font: inherit;
+  font-size: 12px;
+}
+
+.invite-code-card {
+  margin-top: 16px;
+  padding: 14px;
+  border: 1px solid #bfdbfe;
+  border-radius: 9px;
+  background: #eff6ff;
+}
+
+.invite-code-heading strong {
+  color: #1e3a8a;
+  font-size: 13px;
+}
+
+.invite-code-heading p,
+.invite-code-notice {
+  margin: 6px 0 0;
+  color: #475569;
+  font-size: 12px;
+}
+
+.invite-code-row {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  margin-top: 10px;
+}
+
+.invite-code-row code {
+  min-width: 0;
+  overflow-wrap: anywhere;
+  padding: 7px 9px;
+  border: 1px solid #dbeafe;
+  border-radius: 6px;
+  background: #ffffff;
+  color: #1e293b;
+  font-size: 13px;
+}
+
+.invite-copy-button {
+  flex-shrink: 0;
+  padding: 7px 11px;
+  border: 0;
+  border-radius: 6px;
+  background: #2563eb;
+  color: #ffffff;
+  font: inherit;
+  font-size: 12px;
+  font-weight: 700;
+}
+
+.invite-copy-button:disabled {
+  cursor: wait;
+  opacity: 0.7;
+}
+
+.invite-code-error {
+  margin: 8px 0 0;
+  color: #b91c1c;
+  font-size: 12px;
+}
+
 .member-count {
   flex-shrink: 0;
 
@@ -1019,6 +1336,16 @@ button:hover {
   padding: 15px 0;
 }
 
+.member-message {
+  color: #64748b;
+  font-size: 12px;
+  margin: 10px 0;
+}
+
+.member-error {
+  color: #b91c1c;
+}
+
 
 /* メンバー追加ボタン */
 .add-member-button {
@@ -1035,6 +1362,11 @@ button:hover {
 
   font-size: 13px;
   font-weight: bold;
+}
+
+.add-member-button:disabled {
+  cursor: wait;
+  opacity: 0.7;
 }
 
 .add-member-button:hover {
@@ -1191,6 +1523,14 @@ button:hover {
 /* スマートフォン対応 */
 @media (max-width: 700px) {
 
+  .home-container {
+    height: auto;
+    min-height: 100dvh;
+    flex-wrap: wrap;
+    overflow-y: auto;
+    overflow-x: hidden;
+  }
+
   .left-panel {
     flex-basis: 150px;
     width: 150px;
@@ -1212,7 +1552,14 @@ button:hover {
   }
 
   .center-panel {
+    flex: 1 1 calc(100% - 120px);
     padding: 12px;
+  }
+
+  .chat-panel {
+    flex: 1 0 100%;
+    width: 100%;
+    min-width: 0;
   }
 
   .home-header h1 {
@@ -1254,7 +1601,6 @@ button:hover {
   }
 }
 
-/* 自分の担当作業 */
 .my-task-panel { margin-top: 20px; padding: 20px; background: white; border: 1px solid #e2e8f0; border-radius: 12px; color: #334155; text-align: left; }
 .my-task-header { display: flex; align-items: center; justify-content: space-between; gap: 10px; flex-wrap: wrap; }
 .my-task-header h3 { margin: 0; font-size: 16px; }
