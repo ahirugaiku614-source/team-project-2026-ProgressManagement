@@ -293,8 +293,9 @@ import {
 } from 'vue'
 
 import { useRouter, useRoute } from 'vue-router'
-import { onAuthStateChanged, signOut } from 'firebase/auth'
+import { onAuthStateChanged } from 'firebase/auth'
 import { auth } from '../firebase'
+import { logoutCurrentUser } from '../services/logout'
 
 import {
   apiRequest
@@ -700,7 +701,7 @@ async function escapeToProject() {
 async function leaveRecovery() {
   if (isLoading.value || isChecking.value) return
   try {
-    await signOut(auth)
+    await logoutCurrentUser()
     await router.replace('/login')
   } catch (error) {
     errorMessage.value = error.message

@@ -15,6 +15,7 @@ from uuid import UUID
 from fastapi import FastAPI,WebSocket,WebSocketDisconnect
 
 
+AUTH_REQUEST_TIMEOUT=0.7
 AUTH_CHECK_TIMEOUT=1.0
 # A 204 proves authorization only as of the query start, not its later response time.
 AUTH_LEASE_SECONDS=1.5
@@ -47,7 +48,7 @@ class FixedLeaseCheck:
         self.opener=self._default_opener
 
     def _keepalive_request(self,path,cookie,started):
-        deadline=started+0.7
+        deadline=started+AUTH_REQUEST_TIMEOUT
         for attempt in range(2):
             remaining=deadline-time.monotonic()
             if remaining<=0.02:raise TimeoutError('Authorization check deadline exceeded')
@@ -106,7 +107,7 @@ class FixedLeaseCheck:
                     status,elapsed_ms)
                 return False
             request=urllib.request.Request(self.base+'/api/editor-gateway/'+workspace,headers={'Cookie':cookie})
-            with self.opener.open(request,timeout=0.7) as response:
+            with self.opener.open(request,timeout=AUTH_REQUEST_TIMEOUT) as response:
                 elapsed_ms=(time.monotonic()-started)*1000
                 logging.getLogger(__name__).info(
                     'Authorization endpoint response status=%d elapsed_ms=%.1f',

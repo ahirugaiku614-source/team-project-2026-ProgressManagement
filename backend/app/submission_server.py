@@ -6,7 +6,10 @@ import stat
 import struct
 import sys
 import time
+from contextvars import ContextVar
 from app.submission_rpc import MAX_REQUEST, MAX_RESPONSE, reject
+_DEFAULT_TIMEOUT = object()
+RPC_HANDLER_DEADLINE=ContextVar('uds_handler_deadline',default=None)
 
 
 def socket_parent(path):
@@ -26,7 +29,10 @@ class UDSServer:
     正常終了でもsocketは残す。異常終了後の削除は管理者が同一性を確認して別途承認する。
     """
     def __init__(self, endpoint, handler, allowed_uid, allowed_gid, *, enabled=False,
-                 timeout=5.0, monotonic=time.monotonic, max_request=MAX_REQUEST, max_timeout=10):
+                 timeout=_DEFAULT_TIMEOUT, monotonic=time.monotonic, max_request=MAX_REQUEST, max_timeout=10):
+        # 明示timeoutを渡す初期化・配備RPCには適用しない。収集待機だけの管理側設定。
+        if timeout is _DEFAULT_TIMEOUT:
+            timeout = float(os.environ.get('COLLECTION_SERVER_TIMEOUT_SECONDS', '5'))
         if type(allowed_uid) is not int or type(allowed_gid) is not int or min(allowed_uid,allowed_gid)<=0: reject()
         if type(max_timeout) not in (int,float) or not 10<=max_timeout<=60: reject()
         if type(timeout) not in (int,float) or not 0<timeout<=max_timeout: reject()
@@ -73,7 +79,11 @@ class UDSServer:
             # クライアントは送信方向をshutdownして、一要求だけであることを示す。
             budget()
             if connection.recv(1): reject()
-            budget(); response=self.handler.handle(frame); budget()
+            budget()
+            token=RPC_HANDLER_DEADLINE.set(deadline)
+            try:response=self.handler.handle(frame)
+            finally:RPC_HANDLER_DEADLINE.reset(token)
+            budget()
             if not isinstance(response,bytes) or len(response)>MAX_RESPONSE+4: reject()
             connection.sendall(response)
         except Exception:

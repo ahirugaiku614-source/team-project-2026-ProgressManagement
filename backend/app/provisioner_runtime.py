@@ -3,13 +3,19 @@
 WebバックエンドにはDockerソケットを公開せず、本モジュールのみが固定設定JSONと
 署名付きUDS RPC（SO_PEERCRED + HMAC）を通じて許可されたコンテナ操作を実行する。
 """
+from concurrent.futures import ThreadPoolExecutor
+from contextvars import ContextVar,copy_context
+from functools import wraps
 import json
+import hashlib
+from dataclasses import asdict
 import os
 from pathlib import Path, PurePosixPath
 import secrets
 import signal
 import subprocess
 import sys
+import time
 from uuid import UUID
 
 from app.provisioner_rpc import (
@@ -21,10 +27,40 @@ from app.provisioner_rpc import (
     validate_internal_socket_path,
     validate_internal_upstream,
 )
-from app.submission_ledger import private_storage
+from app.submission_ledger import private_storage,private_parent
 from app.submission_provider import ProviderUnavailable
 from app.submission_rpc import RPCKeys, reject
 from app.workspace_bootstrap import private_bytes
+
+PROVISIONING_BUDGET_SECONDS=50
+PROVISIONING_SERVER_SECONDS=55
+PROVISIONING_RPC_SECONDS=60
+_deadline=ContextVar('provisioning_deadline',default=None)
+
+
+def bounded_runtime(seconds,rpc_seconds=None):
+    def decorate(method):
+        @wraps(method)
+        def call(self,*args,**kwargs):
+            clock=getattr(self,'_monotonic',time.monotonic)
+            end=clock()+seconds
+            from app.submission_server import RPC_HANDLER_DEADLINE
+            handler_end=RPC_HANDLER_DEADLINE.get()
+            if handler_end is not None:end=min(end,handler_end-2)
+            if rpc_seconds is not None and args and isinstance(args[0],dict) and type(args[0].get('issued_at')) is int:
+                # 署名済み受付時刻から待ち行列時間も差し引く。認可の有効期間は延長しない。
+                left=args[0]['issued_at']+rpc_seconds-getattr(self,'_wall_clock',time.time)()-2
+                end=min(end,clock()+max(0,left))
+            if _deadline.get() is not None:end=min(end,_deadline.get())
+            token=_deadline.set(end)
+            try:
+                self._remaining()
+                result=method(self,*args,**kwargs)
+                self._remaining()
+                return result
+            finally:_deadline.reset(token)
+        return call
+    return decorate
 
 
 def _keys_from(settings):
@@ -44,7 +80,7 @@ def build_remote_provisioner_driver(settings, *, enabled=False):
         int(settings['server_uid']),
         enabled=True,
         max_request=64 * 1024,
-        max_timeout=45,
+        max_timeout=PROVISIONING_RPC_SECONDS,
     )
     return RemoteProvisionerDriver(keys, transport, auth_key)
 
@@ -52,9 +88,10 @@ def build_remote_provisioner_driver(settings, *, enabled=False):
 class DockerRuntimeExecutor:
     """固定イメージ・固定ネットワーク・固定リソース制限で実code-serverコンテナを配備する。"""
 
-    def __init__(self, settings, *, runner=subprocess.run):
+    def __init__(self, settings, *, runner=subprocess.run,monotonic=time.monotonic):
         self.settings = dict(settings)
         self.runner = runner
+        self._monotonic=monotonic
         self.prefix = validate_container_name(settings.get('container_prefix', 'phase1-auto'))
         self.network = validate_container_name(settings['docker_network'])
         self.editor_image = str(settings['editor_image'])
@@ -90,6 +127,9 @@ class DockerRuntimeExecutor:
         if self.editor_auth_mode not in ('password', 'none'):
             raise ValueError('Invalid editor_auth_mode')
         self.index_html = settings.get('index_html', '/stage10d-native.html')
+        self.readiness_client_container=validate_container_name(settings['readiness_client_container']) if settings.get('readiness_client_container') else None
+        self.readiness_client_settings=validate_internal_socket_path(settings.get('readiness_client_settings','/run/workspace-config/settings.json'))
+        self.host_collector_app_root=validate_internal_socket_path(settings['host_collector_app_root']) if settings.get('host_collector_app_root') else None
 
     def _member_uid(self, member_id):
         default_uid = int(self.settings.get('default_member_uid', 2000 + int(member_id)))
@@ -97,6 +137,69 @@ class DockerRuntimeExecutor:
         if uid <= 0 or uid > 65535:
             raise ProviderUnavailable('Invalid non-root member UID')
         return uid
+
+    @staticmethod
+    def _binding(req):
+        # 名前の短縮UUIDだけでは一致証拠にならない。全対象と世代をlabelへ束縛する。
+        fields=('workspace_id','basis_id','member_id','team_id','project_id','task_id','source_generation')
+        return hashlib.sha256(json.dumps({k:req[k] for k in fields},sort_keys=True).encode()).hexdigest()
+
+    @bounded_runtime(8,rpc_seconds=10)
+    def lookup(self,req):
+        """失敗/切断後の読取り照会。起動・設定生成・ファイル変更は行わない。"""
+        ws=str(UUID(req['workspace_id']))
+        if not self.collector_image:return None
+        names=[self._container_name(ws),self._collector_container_name(ws)]
+        result=self._run_docker(['inspect',*names],check=False)
+        if result.returncode!=0:return None
+        rows=json.loads(result.stdout)
+        if len(rows)!=2:return None
+        uid=self._member_uid(req['member_id'])
+        for row,name,image in zip(rows,names,(self.editor_image,self.collector_image)):
+            if (row.get('Name')!='/'+name or not row.get('State',{}).get('Running')
+                    or row.get('Config',{}).get('Image')!=image
+                    or row['Config'].get('User')!=f'{uid}:{uid}'
+                    or row['Config'].get('Labels',{}).get('team.provisioning.binding')!=self._binding(req)
+                    or row.get('HostConfig',{}).get('ReadonlyRootfs') is not True):return None
+        upstream=f'ws://{self._alias_name(ws)}:8080'
+        if not self.routes_file.exists() or json.loads(self.routes_file.read_text()).get(ws)!=upstream:return None
+        endpoint=str(PurePosixPath(self.backend_collector_sockets_root)/ws/'socket'/'collect.sock')
+        runtime=ProvisionedRuntime(validate_internal_upstream(upstream),validate_internal_socket_path(endpoint),names[0])
+        proof=self.routes_file.parent/'provisioning-receipts'/f'{ws}.json'
+        if not proof.exists():return None
+        # routeファイルだけではreload完了の証拠にならない。全処理後の完了記録も照合する。
+        data=private_bytes(str(proof),4096) if sys.platform=='linux' else proof.read_bytes()
+        if json.loads(data)!=self._receipt_body(req,runtime):return None
+        self._await_readiness(req,runtime)
+        return runtime
+
+    def _receipt_body(self,req,runtime):
+        return {'version':1,'binding':self._binding(req),'editor_image':self.editor_image,
+                'collector_image':self.collector_image,'runtime':asdict(runtime)}
+
+    def _publish_receipt(self,req,runtime):
+        """fsync済みの完了記録だけを排他的に公開し、既存証拠は上書きしない。"""
+        parent=self.routes_file.parent/'provisioning-receipts'
+        parent.mkdir(mode=0o700,exist_ok=True)
+        final=parent/(str(UUID(req['workspace_id']))+'.json')
+        if sys.platform=='linux':private_parent(final)
+        body=json.dumps(self._receipt_body(req,runtime),sort_keys=True).encode()
+        temporary=parent/('pending-'+secrets.token_hex(16)+'.json')
+        fd=os.open(temporary,os.O_WRONLY|os.O_CREAT|os.O_EXCL,0o600)
+        with os.fdopen(fd,'wb') as stream:
+            stream.write(body);stream.flush();os.fsync(stream.fileno())
+        self._remaining()
+        try:os.link(temporary,final)
+        except FileExistsError:
+            existing=private_bytes(str(final),4096) if sys.platform=='linux' else final.read_bytes()
+            if existing!=body:raise ProviderUnavailable('Provisioning receipt conflict')
+        # 削除するのは直前に排他作成した、自分の一時メタデータだけ。
+        temporary.unlink()
+        if sys.platform=='linux':
+            directory=os.open(parent,os.O_RDONLY|os.O_DIRECTORY)
+            try:os.fsync(directory)
+            finally:os.close(directory)
+        self._remaining()
 
     def _container_name(self, workspace_id):
         ws = str(UUID(workspace_id))
@@ -117,10 +220,106 @@ class DockerRuntimeExecutor:
         return f'auto-ed-{ws[:8]}'
 
     def _run_docker(self, args, *, check=True):
-        res = self.runner(['docker', *args], capture_output=True, text=True, timeout=30)
+        res = self._run_command(['docker', *args], capture_output=True, text=True, timeout=45)
         if check and res.returncode != 0:
             raise ProviderUnavailable('Container runtime command failed')
         return res
+
+    def _remaining(self,limit=45):
+        end=_deadline.get()
+        remaining=limit if end is None else min(limit,end-getattr(self,'_monotonic',time.monotonic)())
+        if remaining<=0:raise ProviderUnavailable('Provisioning execution deadline exceeded')
+        return remaining
+
+    def _run_command(self,args,**kwargs):
+        kwargs['timeout']=self._remaining(kwargs.get('timeout',45))
+        result=self.runner(args,**kwargs)
+        self._remaining()
+        return result
+
+    def _await_readiness(self,req,runtime):
+        """HTTPと用途別HMACのUDS応答を確認する。収集・許可発行・台帳消費は行わない。"""
+        if not self.collector_image or not self.readiness_client_container:
+            raise ProviderUnavailable('Authenticated collector readiness is not configured')
+        ws=str(UUID(req['workspace_id']));uid=self._member_uid(req['member_id'])
+        names=[self._container_name(ws),self._collector_container_name(ws)]
+        while True:
+            self._remaining()
+            inspected=self._run_docker(['inspect',*names],check=False)
+            if inspected.returncode==0:
+                rows=json.loads(inspected.stdout)
+                if len(rows)!=2:raise ProviderUnavailable('Runtime identity mismatch')
+                for row,name,image in zip(rows,names,(self.editor_image,self.collector_image)):
+                    if (row.get('Name')!='/'+name or row.get('Config',{}).get('Image')!=image
+                            or row['Config'].get('User')!=f'{uid}:{uid}'
+                            or row['Config'].get('Labels',{}).get('team.provisioning.binding')!=self._binding(req)
+                            or row.get('HostConfig',{}).get('ReadonlyRootfs') is not True):
+                        raise ProviderUnavailable('Runtime identity mismatch')
+                if all(row.get('State',{}).get('Running') is True for row in rows):
+                    if self._editor_ready(runtime.container_name) and self._collector_ready(req):return
+            time.sleep(min(.25,self._remaining(.25)))
+
+    def require_readiness_configuration(self):
+        if (not self.collector_image or self.collector_root is None
+                or not getattr(self,'readiness_client_container',None)):
+            raise ProviderUnavailable('Authenticated readiness configuration required before provisioning')
+
+    def _editor_ready(self,container):
+        # healthzのexpiredは利用heartbeatの不在で、認可失効やHTTP待受不能とは別。
+        script="""const http=require('http');let size=0,body='';
+const r=http.get('http://127.0.0.1:8080/healthz',res=>{
+res.on('data',b=>{size+=b.length;if(size>4096){r.destroy();process.exitCode=2;}else body+=b;});
+res.on('end',()=>{try{const h=JSON.parse(body);if(res.statusCode!==200||!['alive','expired'].includes(h.status)||!Number.isFinite(h.lastHeartbeat))process.exit(2);process.stdout.write('READY',()=>process.exit(0));}catch{process.exit(2);}});
+});setTimeout(()=>{r.destroy();process.exit(2)},1200);r.setTimeout(1000,()=>r.destroy());r.on('error',()=>process.exit(2));"""
+        result=self._run_command(['docker','exec',container,'/usr/lib/code-server/lib/node','-e',script],
+            capture_output=True,text=True,timeout=2)
+        return result.returncode==0 and result.stdout=='READY'
+
+    def _collector_ready(self,req):
+        ws,uid,_,_,_,_,config=self._collector_spec(req)
+        # 既存管理backendの非root clientを使う。鍵の追加配布・新container起動はしない。
+        script='''import signal
+signal.signal(signal.SIGALRM,signal.SIG_DFL);signal.setitimer(signal.ITIMER_REAL,2)
+import os,json,time,hashlib,sys
+from uuid import uuid4
+from app.submission_rpc import pack,unpack,canonical,MAX_REQUEST,MAX_RESPONSE,RPCKeys
+from app.submission_uds import UnixSocketTransport
+from app.workspace_bootstrap import private_bytes
+from app.db.database import SessionLocal
+from app.provisioning_jobs import _authorized
+from app import models
+from sqlalchemy import text
+request=json.load(sys.stdin);uid=request.pop('owner_uid');client=request.pop('client_uid')
+endpoint=request.pop('endpoint');basis_id=request.pop('basis_id')
+if (os.geteuid(),os.getegid())!=(client,client):raise RuntimeError('Non-root client identity mismatch')
+settings=json.loads(private_bytes(sys.argv[1],65536));templates=settings['collector_templates']
+tpl=templates.get(str(request['target']['student_id'])) or templates.get('default')
+if not tpl or int(tpl['owner_uid'])!=uid:raise RuntimeError('Collector client configuration mismatch')
+with SessionLocal() as db:
+ db.execute(text('SET LOCAL statement_timeout=1000'));db.execute(text('SET LOCAL lock_timeout=500'))
+ row=db.get(models.WorkWorkspaceProvisioning,request['workspace_id'])
+ if row is None or row.state not in ('READY','PROVISIONING') or row.basis_id!=basis_id:raise RuntimeError('No current provisioning binding')
+ basis=_authorized(db,row)
+ expected={'team_id':basis.team_id,'project_id':basis.project_id,'task_id':basis.task_id,'student_id':basis.member_id,'folder_path':basis.folder_path}
+ if expected!=request['target'] or basis.source_generation!=request['generation']:raise RuntimeError('Current target mismatch')
+ if row.state=='READY' and row.collector_endpoint!=endpoint:raise RuntimeError('Endpoint mismatch')
+ db.rollback()
+keys=[private_bytes(tpl[name+'_key_file'],64) for name in ('request','response')]
+RPCKeys(*keys)
+now=int(time.time());request.update(version=1,operation='READINESS',nonce=str(uuid4()),issued_at=now,expires_at=now+5)
+t=UnixSocketTransport(endpoint,uid,enabled=True)
+reply=t.exchange(pack(request,keys[0],b'COLLECTOR_READINESS_REQUEST\\0',MAX_REQUEST),timeout=1,max_response=MAX_RESPONSE+4)
+result=unpack(reply,keys[1],b'COLLECTOR_READINESS_RESPONSE\\0',MAX_RESPONSE)
+if result!={'binding':hashlib.sha256(canonical(request)).hexdigest(),'ready':True}:raise RuntimeError('Readiness binding mismatch')
+if not request['issued_at']<=int(time.time())<request['expires_at']:raise RuntimeError('Readiness expired')
+print('READY',end='')
+'''
+        request={'workspace_id':ws,'target':config['target'],'generation':int(req['source_generation']),
+                 'owner_uid':uid,'client_uid':self.collector_client_uid,'basis_id':req['basis_id'],
+                 'endpoint':str(PurePosixPath(self.backend_collector_sockets_root)/ws/'socket'/'collect.sock')}
+        args=['docker','exec','-i',self.readiness_client_container,'python','-B','-c',script,self.readiness_client_settings]
+        result=self._run_command(args,input=json.dumps(request),capture_output=True,text=True,timeout=3)
+        return result.returncode==0 and result.stdout=='READY'
 
     def _ensure_dir_private(self, path, uid):
         path.mkdir(parents=True, exist_ok=True)
@@ -174,8 +373,15 @@ class DockerRuntimeExecutor:
         os.replace(tmp_conf, self.nginx_conf_out)
 
         if self.gateway_container:
-            self._run_docker(['exec', self.gateway_container, 'nginx', '-t'])
+            # gateway起動時と同じ管理設定を検査し、既定設定への取り違えを防ぐ。
+            self._run_docker(['exec', self.gateway_container, 'nginx', '-t', '-c', str(self.nginx_conf_out)])
             self._run_docker(['kill', '-s', 'HUP', self.gateway_container])
+
+    def _editor_config_body(self):
+        if self.editor_auth_mode == 'none':
+            return 'bind-addr: 0.0.0.0:8080\nauth: none\ncert: false\ndisable-telemetry: true\ndisable-update-check: true\n'
+        pw = secrets.token_urlsafe(32)
+        return f'bind-addr: 0.0.0.0:8080\nauth: password\npassword: {pw}\ncert: false\ndisable-telemetry: true\ndisable-update-check: true\n'
 
     def _prepare_rootless_editor_dir(self, ws, uid, cfg_body, host_ws_root):
         self.runtime_root.mkdir(parents=True, exist_ok=True)
@@ -188,7 +394,7 @@ class DockerRuntimeExecutor:
             f'chmod 700 "/rt/{ws}" "/rt/{ws}/editor-data" "/rt/{ws}/editor-config" && '
             f'chmod 600 "/rt/{ws}/editor-config/config.yaml"'
         )
-        cfg_res = self.runner(
+        cfg_res = self._run_command(
             ['docker', 'run', '--rm', '-i', '--cap-drop', 'ALL', '--cap-add', 'CHOWN',
              '--cap-add', 'FOWNER', '--cap-add', 'DAC_OVERRIDE', '--user', '0:0',
              '-v', f'{host_ws_root}:/ws_root:ro',
@@ -199,7 +405,7 @@ class DockerRuntimeExecutor:
         if cfg_res.returncode != 0:
             raise ProviderUnavailable('Workspace directory or runtime config unavailable')
 
-    def _provision_collector(self, req):
+    def _collector_spec(self, req):
         ws = str(UUID(req['workspace_id']))
         uid = self._member_uid(req['member_id'])
         col_name = self._collector_container_name(ws)
@@ -215,7 +421,6 @@ class DockerRuntimeExecutor:
         _, host_ws_root = self._member_workspaces_roots(req['member_id'])
         host_ws_dir = host_ws_root / ('w-' + ws)
         host_col_base = self.host_collector_root
-        self.collector_root.mkdir(parents=True, exist_ok=True)
         col_settings = {
             'authorization_key_file': '/run/collector-keys/authorization.key',
             'request_key_file': '/run/collector-keys/request.key',
@@ -237,14 +442,10 @@ class DockerRuntimeExecutor:
                 'team_id': int(req['team_id']),
             },
         }
-        inspect_col = self._run_docker(['inspect', '-f', '{{.State.Running}}', col_name], check=False)
-        if inspect_col.returncode == 0:
-            if inspect_col.stdout.strip() != 'true':
-                self._run_docker(['start', col_name])
-            return validate_internal_socket_path(
-                str(PurePosixPath(self.backend_collector_sockets_root) / ws / 'socket' / 'collect.sock')
-            )
-        setup_py = '\n'.join([
+        return ws, uid, col_name, member_keys_host, host_ws_dir, host_col_base, col_settings
+
+    def _collector_setup_script(self, ws, uid):
+        return '\n'.join([
             'import os, sqlite3, sys',
             'from pathlib import Path',
             f'base = Path("/col/{ws}")',
@@ -272,17 +473,93 @@ class DockerRuntimeExecutor:
             f'os.chown(sp, {uid}, {uid})',
             'os.chmod(sp, 0o600)',
         ])
-        res = self.runner(
+
+    def _prepare_rootless_both_dirs(self, ws, uid, cfg_body, host_ws_root, col_settings):
+        """editor用とcollector用のrootlessディレクトリ初期化を1回のhelperコンテナでまとめて行う。"""
+        self.runtime_root.mkdir(parents=True, exist_ok=True)
+        self.collector_root.mkdir(parents=True, exist_ok=True)
+        host_rt = self.host_runtime_root
+        host_col_base = self.host_collector_root
+        payload = json.dumps({'editor_cfg': cfg_body, 'col_settings': json.dumps(col_settings, sort_keys=True)})
+        script = '\n'.join([
+            'import json, os, sqlite3, sys',
+            'from pathlib import Path',
+            'data = json.load(sys.stdin)',
+            f'ws_dir = Path("/ws_root/w-{ws}")',
+            'if not ws_dir.is_dir() or ws_dir.is_symlink(): sys.exit(2)',
+            f'rt = Path("/rt/{ws}")',
+            'for sub in ("editor-data", "editor-config"):',
+            '    (rt / sub).mkdir(parents=True, exist_ok=True)',
+            'cfg_path = rt / "editor-config" / "config.yaml"',
+            'if not cfg_path.exists(): cfg_path.write_text(data["editor_cfg"], encoding="utf-8")',
+            'for root_p, dirs, files in os.walk(rt):',
+            f'    os.chown(root_p, {uid}, {uid})',
+            '    for f in files: os.chown(os.path.join(root_p, f), ' + str(uid) + ', ' + str(uid) + ')',
+            'os.chmod(rt, 0o700)',
+            'os.chmod(rt / "editor-data", 0o700)',
+            'os.chmod(rt / "editor-config", 0o700)',
+            'os.chmod(cfg_path, 0o600)',
+            f'base = Path("/col/{ws}")',
+            'for sub, mode in (("socket", 0o770), ("config", 0o700), ("ledger", 0o700)):',
+            '    d = base / sub',
+            '    d.mkdir(parents=True, exist_ok=True)',
+            '    os.chmod(d, mode)',
+            f'    os.chown(d, {uid}, {uid})',
+            'base.chmod(0o711)',
+            f'os.chown(base, {uid}, {uid})',
+            'lp = base / "ledger" / "requests.sqlite"',
+            'if not lp.exists():',
+            '    fd = os.open(lp, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)',
+            '    os.close(fd)',
+            '    conn = sqlite3.connect(lp)',
+            '    conn.execute("PRAGMA synchronous=FULL")',
+            '    conn.executescript("CREATE TABLE meta(version INTEGER NOT NULL CHECK(version=1)); INSERT INTO meta VALUES(1); CREATE TABLE requests(submission_id TEXT PRIMARY KEY, state TEXT NOT NULL CHECK(state IN (\'ACCEPTED\',\'COMPLETE\',\'UNKNOWN\')));")',
+            '    conn.close()',
+            f'os.chown(lp, {uid}, {uid})',
+            'os.chmod(lp, 0o600)',
+            'sp = base / "config" / "settings.json"',
+            'fd = os.open(sp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)',
+            'os.write(fd, data["col_settings"].encode())',
+            'os.close(fd)',
+            f'os.chown(sp, {uid}, {uid})',
+            'os.chmod(sp, 0o600)',
+        ])
+        res = self._run_command(
             ['docker', 'run', '--rm', '-i', '--cap-drop', 'ALL', '--cap-add', 'CHOWN',
              '--cap-add', 'FOWNER', '--cap-add', 'DAC_OVERRIDE', '--user', '0:0',
+             '-v', f'{host_ws_root}:/ws_root:ro',
+             '-v', f'{host_rt}:/rt:rw',
              '-v', f'{host_col_base}:/col:rw',
-             self.collector_image, 'python', '-B', '-c', setup_py],
-            input=json.dumps(col_settings, sort_keys=True), capture_output=True, text=True, timeout=30,
+             self.rootless_helper_image, 'python', '-B', '-c', script],
+            input=payload, capture_output=True, text=True, timeout=45,
         )
         if res.returncode != 0:
-            raise ProviderUnavailable('Collector initialization failed')
-        self._run_docker([
+            raise ProviderUnavailable('Workspace directory or runtime config unavailable')
+
+    def _provision_collector(self, req, *, skip_setup=False):
+        self.collector_root.mkdir(parents=True, exist_ok=True)
+        ws, uid, col_name, member_keys_host, host_ws_dir, host_col_base, col_settings = self._collector_spec(req)
+        if not skip_setup:
+            inspect_col = self._run_docker(['inspect', '-f', '{{.State.Running}}', col_name], check=False)
+            if inspect_col.returncode == 0:
+                if inspect_col.stdout.strip() != 'true':
+                    self._run_docker(['start', col_name])
+                return validate_internal_socket_path(
+                    str(PurePosixPath(self.backend_collector_sockets_root) / ws / 'socket' / 'collect.sock')
+                )
+            setup_py = self._collector_setup_script(ws, uid)
+            res = self._run_command(
+                ['docker', 'run', '--rm', '-i', '--cap-drop', 'ALL', '--cap-add', 'CHOWN',
+                 '--cap-add', 'FOWNER', '--cap-add', 'DAC_OVERRIDE', '--user', '0:0',
+                 '-v', f'{host_col_base}:/col:rw',
+                 self.collector_image, 'python', '-B', '-c', setup_py],
+                input=json.dumps(col_settings, sort_keys=True), capture_output=True, text=True, timeout=30,
+            )
+            if res.returncode != 0:
+                raise ProviderUnavailable('Collector initialization failed')
+        args=[
             'run', '-d', '--name', col_name,
+            '--label', 'team.provisioning.binding='+self._binding(req),
             '--user', f'{uid}:{uid}', '--read-only', '--cap-drop', 'ALL',
             '--security-opt', 'no-new-privileges:true',
             '--cpus', '0.25', '--memory', '192m', '--memory-swap', '384m', '--pids-limit', '32',
@@ -293,14 +570,18 @@ class DockerRuntimeExecutor:
             '-v', f'{host_col_base}/{ws}/config:/run/collector-config:ro',
             '-v', f'{member_keys_host}:/run/collector-keys:ro',
             '-v', f'{host_col_base}/{ws}/ledger:/run/collector-ledger:rw',
-            self.collector_image, 'python', '-B', '-m', 'app.snapshot_runtime',
+        ]
+        if self.host_collector_app_root:
+            args.extend(['-v',f'{self.host_collector_app_root}:/app/app:ro'])
+        args.extend([self.collector_image, 'python', '-B', '-m', 'app.snapshot_runtime',
             '--approved-synthetic', '--settings', '/run/collector-config/settings.json',
         ])
+        self._run_docker(args)
         return validate_internal_socket_path(
             str(PurePosixPath(self.backend_collector_sockets_root) / ws / 'socket' / 'collect.sock')
         )
 
-    def build_docker_run_args(self, req):
+    def build_docker_run_args(self, req, *, skip_prepare=False):
         ws = str(UUID(req['workspace_id']))
         uid = self._member_uid(req['member_id'])
         container = self._container_name(ws)
@@ -311,32 +592,30 @@ class DockerRuntimeExecutor:
         host_rt_dir = self.host_runtime_root / ws
         ed_data = rt_dir / 'editor-data'
         ed_cfg = rt_dir / 'editor-config'
-        if self.editor_auth_mode == 'none':
-            cfg_body = 'bind-addr: 0.0.0.0:8080\nauth: none\ncert: false\ndisable-telemetry: true\ndisable-update-check: true\n'
-        else:
-            pw = secrets.token_urlsafe(32)
-            cfg_body = f'bind-addr: 0.0.0.0:8080\nauth: password\npassword: {pw}\ncert: false\ndisable-telemetry: true\ndisable-update-check: true\n'
-        if self.rootless_helper_image and self.runner is subprocess.run:
-            self._prepare_rootless_editor_dir(ws, uid, cfg_body, host_ws_root)
-        else:
-            ws_dir = ws_root / ('w-' + ws)
-            if not ws_dir.is_dir() or ws_dir.is_symlink():
-                raise ProviderUnavailable('Workspace directory unavailable')
-            self._ensure_dir_private(rt_dir, uid)
-            self._ensure_dir_private(ed_data, uid)
-            self._ensure_dir_private(ed_cfg, uid)
-            cfg_file = ed_cfg / 'config.yaml'
-            if not cfg_file.exists():
-                fd = os.open(cfg_file, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
-                with os.fdopen(fd, 'w', encoding='utf-8') as stream:
-                    stream.write(cfg_body)
-                    stream.flush()
-                    os.fsync(stream.fileno())
-                if hasattr(os, 'chown') and os.geteuid() == 0:
-                    os.chown(cfg_file, uid, uid)
+        cfg_body = self._editor_config_body()
+        if not skip_prepare:
+            if self.rootless_helper_image and self.runner is subprocess.run:
+                self._prepare_rootless_editor_dir(ws, uid, cfg_body, host_ws_root)
+            else:
+                ws_dir = ws_root / ('w-' + ws)
+                if not ws_dir.is_dir() or ws_dir.is_symlink():
+                    raise ProviderUnavailable('Workspace directory unavailable')
+                self._ensure_dir_private(rt_dir, uid)
+                self._ensure_dir_private(ed_data, uid)
+                self._ensure_dir_private(ed_cfg, uid)
+                cfg_file = ed_cfg / 'config.yaml'
+                if not cfg_file.exists():
+                    fd = os.open(cfg_file, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+                    with os.fdopen(fd, 'w', encoding='utf-8') as stream:
+                        stream.write(cfg_body)
+                        stream.flush()
+                        os.fsync(stream.fileno())
+                    if hasattr(os, 'chown') and os.geteuid() == 0:
+                        os.chown(cfg_file, uid, uid)
         args = [
             'run', '-d',
             '--name', container,
+            '--label', 'team.provisioning.binding='+self._binding(req),
             '--user', f'{uid}:{uid}',
             '--network', self.network,
             '--network-alias', alias,
@@ -368,31 +647,87 @@ class DockerRuntimeExecutor:
         ])
         return args
 
+    @bounded_runtime(PROVISIONING_BUDGET_SECONDS,rpc_seconds=PROVISIONING_RPC_SECONDS)
     def provision(self, req):
+        self.require_readiness_configuration()
         ws = str(UUID(req['workspace_id']))
         container = self._container_name(ws)
         alias = self._alias_name(ws)
-        inspect_res = self._run_docker(['inspect', '-f', '{{.State.Running}}', container], check=False)
-        if inspect_res.returncode == 0:
-            if inspect_res.stdout.strip() != 'true':
-                self._run_docker(['start', container])
-        else:
-            args = self.build_docker_run_args(req)
-            self._run_docker(args)
         ws_upstream = validate_internal_upstream(f'ws://{alias}:8080', allowed_schemes=('ws',))
-        if self.collector_image and self.collector_root is not None:
-            collector_ep = self._provision_collector(req)
+        has_collector = bool(self.collector_image and self.collector_root is not None)
+        if has_collector and self.rootless_helper_image and self.runner is subprocess.run:
+            col_name = self._collector_container_name(ws)
+            if not (self.runtime_root / ws).exists() and not (self.collector_root / ws).exists():
+                editor_exists = False
+                col_exists = False
+                editor_running = False
+                col_running = False
+            else:
+                with ThreadPoolExecutor(max_workers=2) as pool:
+                    ed_fut = pool.submit(copy_context().run,self._run_docker, ['inspect', '-f', '{{.State.Running}}', container], check=False)
+                    col_fut = pool.submit(copy_context().run,self._run_docker, ['inspect', '-f', '{{.State.Running}}', col_name], check=False)
+                    inspect_res = ed_fut.result()
+                    inspect_col = col_fut.result()
+                editor_exists = inspect_res.returncode == 0
+                col_exists = inspect_col.returncode == 0
+                editor_running = editor_exists and inspect_res.stdout.strip() == 'true'
+                col_running = col_exists and inspect_col.stdout.strip() == 'true'
+            both_missing = (not editor_exists) and (not col_exists)
+            if both_missing:
+                uid = self._member_uid(req['member_id'])
+                _, host_ws_root = self._member_workspaces_roots(req['member_id'])
+                _, _, _, _, _, _, col_settings = self._collector_spec(req)
+                self._prepare_rootless_both_dirs(ws, uid, self._editor_config_body(), host_ws_root, col_settings)
+
+            def _ensure_editor():
+                if editor_exists:
+                    if not editor_running:
+                        self._run_docker(['start', container])
+                else:
+                    self._run_docker(self.build_docker_run_args(req, skip_prepare=both_missing))
+
+            def _ensure_collector():
+                if col_exists:
+                    if not col_running:
+                        self._run_docker(['start', col_name])
+                    return validate_internal_socket_path(
+                        str(PurePosixPath(self.backend_collector_sockets_root) / ws / 'socket' / 'collect.sock')
+                    )
+                return self._provision_collector(req, skip_setup=both_missing)
+
+            with ThreadPoolExecutor(max_workers=2) as pool:
+                ed_run = pool.submit(copy_context().run,_ensure_editor)
+                col_run = pool.submit(copy_context().run,_ensure_collector)
+                ed_run.result()
+                collector_ep = col_run.result()
         else:
-            collector_ep = validate_internal_socket_path(
-                str(PurePosixPath(self.settings.get('collector_endpoint_dir', '/run/collector-a')) / 'collect.sock')
-            )
-        self._write_routes_and_reload({ws: ws_upstream})
-        return ProvisionedRuntime(
+            inspect_res = self._run_docker(['inspect', '-f', '{{.State.Running}}', container], check=False)
+            if inspect_res.returncode == 0:
+                if inspect_res.stdout.strip() != 'true':
+                    self._run_docker(['start', container])
+            else:
+                args = self.build_docker_run_args(req)
+                self._run_docker(args)
+            if has_collector:
+                collector_ep = self._provision_collector(req)
+            else:
+                collector_ep = validate_internal_socket_path(
+                    str(PurePosixPath(self.settings.get('collector_endpoint_dir', '/run/collector-a')) / 'collect.sock')
+                )
+        runtime=ProvisionedRuntime(
             editor_upstream=ws_upstream,
             collector_endpoint=collector_ep,
             container_name=container,
         )
+        self._await_readiness(req,runtime)
+        self._remaining()
+        self._write_routes_and_reload({ws: ws_upstream})
+        self._remaining()
+        self._await_readiness(req,runtime)
+        self._publish_receipt(req,runtime)
+        return runtime
 
+    @bounded_runtime(8,rpc_seconds=10)
     def verify_alive(self, req):
         container = self._container_name(req['workspace_id'])
         res = self._run_docker(['inspect', '-f', '{{.State.Running}}', container], check=False)
@@ -404,6 +739,7 @@ class DockerRuntimeExecutor:
             return cres.returncode == 0 and cres.stdout.strip() == 'true'
         return True
 
+    @bounded_runtime(8,rpc_seconds=10)
     def retire(self, req):
         ws = str(UUID(req['workspace_id']))
         container = self._container_name(ws)
@@ -419,6 +755,7 @@ def configured_provisioner_server(settings, *, enabled=False):
     from app.submission_server import UDSServer
     keys, auth_key = _keys_from(settings)
     executor = DockerRuntimeExecutor(settings)
+    executor.require_readiness_configuration()
     handler = ProvisionerRPCServer(keys, ProvisionerAuthorizationVerifier(auth_key), executor)
     return UDSServer(
         settings['endpoint'],
@@ -426,8 +763,8 @@ def configured_provisioner_server(settings, *, enabled=False):
         int(settings['client_uid']),
         int(settings['client_gid']),
         enabled=True,
-        timeout=35,
-        max_timeout=45,
+        timeout=PROVISIONING_SERVER_SECONDS,
+        max_timeout=PROVISIONING_RPC_SECONDS,
         max_request=64 * 1024,
     )
 

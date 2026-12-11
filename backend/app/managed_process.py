@@ -10,6 +10,7 @@ import time
 from app.submission_provider import ProviderUnavailable
 
 MAX_MESSAGE = 15 * 1024 * 1024
+_DEFAULT_TIMEOUT = object()
 
 
 class WorkerUnknown(ProviderUnavailable):
@@ -17,7 +18,10 @@ class WorkerUnknown(ProviderUnavailable):
 
 
 class ManagedProcess:
-    def __init__(self, *, enabled=False, timeout=3.0, program=None, process_factory=subprocess.Popen):
+    def __init__(self, *, enabled=False, timeout=_DEFAULT_TIMEOUT, program=None, process_factory=subprocess.Popen):
+        # 管理側だけが調整する処理待機時間。認可期限や既存の最大8秒は変更しない。
+        if timeout is _DEFAULT_TIMEOUT:
+            timeout = float(os.environ.get('COLLECTION_WORKER_TIMEOUT_SECONDS', '3'))
         if type(timeout) not in (int,float) or not 0 < timeout <= 8:raise ValueError('Invalid worker deadline')
         self.enabled=enabled;self.timeout=timeout;self.process_factory=process_factory
         self.failed=False

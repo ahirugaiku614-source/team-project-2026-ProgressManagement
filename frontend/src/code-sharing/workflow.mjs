@@ -9,6 +9,7 @@ export const reviewLabel = row => row.integration?.status === 'COMPLETED' ? '統
     : ({ PENDING: 'レビュー待ち', APPROVED: '承認済み', CHANGES_REQUESTED: '修正が必要' }[row.review_decision] || '状態未取得')
 
 export function provisioningStatusLabel(s) {
+  if (s.environment?.provisioning_reason === 'PROVISIONING_RESULT_UNKNOWN') return '結果を確認中'
   if ((s.busy && ['ENVIRONMENT', 'PROVISION'].includes(s.operation))
       || s.environment?.provisioning_state === 'PROVISIONING') return '準備中'
   if (s.environment?.provisioning_state === 'READY' && s.environment?.auto_connect_ready) return '接続可能'
@@ -44,12 +45,22 @@ export function createWorkflow({ request, state = initialState(), storage = null
   // セッションIDを手入力する画面や、URLから模擬機能へ切り替える機能は作らない。
   const s = state; s.sessionConnected = !!sessionSource
   let managedSession = null
+  let managedSessionExpires = 0
   let editorLeaseTimer = null, editorLeaseVersion = 0
   function stopEditorLease() {
     // 画面・対象・認証が変わった後に、古い編集環境の更新を予約し続けない。
     editorLeaseVersion++
     if (editorLeaseTimer !== null) cancelEditorLease(editorLeaseTimer)
     editorLeaseTimer = null
+  }
+  function requireCurrentSession() {
+    // 既知の期限切れを送信前に拒否し、結果不明の準備記録を余分に作らない。
+    // 外部sourceの有効性と、現在の権限の最終判定は既存のサーバー検証に委ねる。
+    if (sessionSource || (uuid(managedSession) && managedSessionExpires > now())) return true
+    stopEditorLease(); managedSession = null; managedSessionExpires = 0
+    s.sessionConnected = false; s.editorUrl = null
+    s.error = explain({ code: 'EDIT_SESSION_UNVERIFIED' })
+    return false
   }
   // コンテキストと読取り操作ごとの世代を持ち、遅れた応答による画面の巻戻りを防止する。
   // 書込みは単一ラッチで直列化し、画面切替をサーバー操作の取消しとは解釈しない。
@@ -70,7 +81,7 @@ export function createWorkflow({ request, state = initialState(), storage = null
   function read(k) { try { const value = storage?.getItem(k) || 'null'; return value.length > 4096 ? { invalid: true } : JSON.parse(value) } catch { return { invalid: true } } }
   function clearWork() {
     stopEditorLease()
-    managedSession = null; s.sessionConnected = !!sessionSource
+    managedSession = null; managedSessionExpires = 0; s.sessionConnected = !!sessionSource
     s.editorUrl = null
     Object.assign(s, { basis: null, environment: null, environmentRetry: null, candidates: [], selectedDeletes: [], deletionIds: [], preview: null,
       journal: null, result: null, title: '', description: '', previousRequestId: null })
@@ -151,7 +162,7 @@ export function createWorkflow({ request, state = initialState(), storage = null
       if (e !== epoch || work !== workEpoch) return
       if (s.basis?.id !== current.basis?.id) {
         // 新世代へ旧session・確認ID・接続リンクを持ち越さない。旧環境自体は削除しない。
-        stopEditorLease(); managedSession = null; s.sessionConnected = !!sessionSource
+        stopEditorLease(); managedSession = null; managedSessionExpires = 0; s.sessionConnected = !!sessionSource
         s.preview = null; s.editorUrl = null; s.result = null; s.environmentRetry = null
       }
       s.basis = current.basis; s.environment = environment; restore()
@@ -197,7 +208,7 @@ export function createWorkflow({ request, state = initialState(), storage = null
       if (e !== epoch) return
       if (!uuid(result.session_id) || !Number.isFinite(serverTime(result.expires_at)) || serverTime(result.expires_at) <= now()) throw new ApiError(502, 'RESPONSE_INVALID')
       stopEditorLease(); s.editorUrl = null
-      managedSession = result.session_id; s.sessionConnected = true
+      managedSession = result.session_id; managedSessionExpires = serverTime(result.expires_at); s.sessionConnected = true
       s.message = '管理側で編集セッションを確認しました。未保存の変更は提出対象に含まれません。'
     })
   }
@@ -224,7 +235,7 @@ export function createWorkflow({ request, state = initialState(), storage = null
         try { await update() } catch (error) {
           if (!current()) return
           // 結果不明・失効を成功とせず、自動再試行しない。収集や保存は呼ばない。
-          stopEditorLease(); managedSession = null; s.sessionConnected = false; s.editorUrl = null
+          stopEditorLease(); managedSession = null; managedSessionExpires = 0; s.sessionConnected = false; s.editorUrl = null
           s.error = explain(error) + ' 接続の更新を停止しました。編集内容を保持し、編集セッションを再確認してください。'
         }
       }, Math.min(20000, Math.max(1000, Math.floor(remaining / 3))))
@@ -285,13 +296,18 @@ export function createWorkflow({ request, state = initialState(), storage = null
         throw new ApiError(502, 'RESPONSE_INVALID')
       }
       stopEditorLease(); s.editorUrl = null
-      managedSession = result.session_id; s.sessionConnected = true
+      managedSession = result.session_id; managedSessionExpires = serverTime(result.expires_at); s.sessionConnected = true
     }
     return !!(await startEditorAccess(e))
   }
   async function waitForProvisioning(e) {
-    for (let attempt = 0; attempt < 20; attempt += 1) {
+    // HTTPは15秒のまま。二人の配備が直列化されても、受付済み要求を再送せず
+    // 最大2分は読取り照会だけを継続する。終了後もPROVISIONINGを失敗とは表示しない。
+    for (let attempt = 0; attempt < 40; attempt += 1) {
       if (e !== epoch || s.environment?.provisioning_state !== 'PROVISIONING') break
+      if (s.environment?.provisioning_reason === 'PROVISIONING_RESULT_UNKNOWN') {
+        s.error = explain({ code: 'PROVISIONING_RESULT_UNKNOWN' }); return
+      }
       s.message = '作業環境を起動しています。準備完了までしばらくお待ちください。'
       await new Promise(resolve => setTimeout(resolve, 3000))
       if (e !== epoch) return
@@ -360,6 +376,7 @@ export function createWorkflow({ request, state = initialState(), storage = null
   }
   async function prepareEnvironment(latest = false) {
     if (!s.taskId || (latest && (!active() || !s.sessionConnected)) || (!latest && s.basis?.state === 'ACTIVE')) return
+    if (latest && !requireCurrentSession()) return
     const k = key() + ':environment'
     const previous = latest ? s.basis.id : null
     await mutate('ENVIRONMENT', async e => {
@@ -411,6 +428,7 @@ export function createWorkflow({ request, state = initialState(), storage = null
   }
   async function collect() {
     if (!active() || (!sessionSource && !managedSession) || s.journal?.request_id || s.journal?.pending) return
+    if (!requireCurrentSession()) return
     const base = taskPath(), path = workPath(), basisId = s.basis.id, k = key()
     await mutate('COLLECTION', async e => {
       const sessionId = sessionSource ? await sessionSource() : managedSession

@@ -8,6 +8,7 @@ import base64
 import hashlib
 import hmac
 import json
+import os
 import threading
 import time
 from uuid import UUID, uuid4
@@ -21,6 +22,7 @@ MAX_RESPONSE = 15 * 1024 * 1024
 MAX_FILES = 1000
 MAX_FILE = 1024 * 1024
 MAX_TOTAL = 10 * MAX_FILE
+_DEFAULT_TIMEOUT = object()
 
 
 def reject():
@@ -179,11 +181,17 @@ class CollectorRPCServer:
     sourcesは管理側が登録した対象と世代。ユーザー入力からrootやURLを組み立てない。
     authorizeは現在の認可・編集セッション・保存状態を独立確認するコールバック。
     """
-    def __init__(self, keys, ledger, sources, authorize, clock=lambda: int(time.time())):
+    def __init__(self, keys, ledger, sources, authorize, clock=lambda: int(time.time()), *, readiness_workspace_id=None):
         self.keys, self.ledger, self.sources = keys, ledger, dict(sources)
         self.authorize, self.clock = authorize, clock
+        self.readiness_workspace_id=readiness_workspace_id
 
     def handle(self, frame):
+        if self.readiness_workspace_id is not None and len(self.sources)==1:
+            from app.collector_readiness import response
+            target,(generation,_)=next(iter(self.sources.items()))
+            reply=response(frame,self.keys,self.readiness_workspace_id,target,generation,self.clock())
+            if reply is not None:return reply
         request = unpack(frame, self.keys.request_key, b'REQUEST\0', MAX_REQUEST)
         validate_request(request, self.clock())
         target = target_from(request['target'])
@@ -214,7 +222,10 @@ class CollectorRPCClient:
     SO_PEERCRED、別ホストでは相互TLSを追加する。本文をネットワークへ平文公開しない。
     """
     def __init__(self, keys, ledger, generation_for, transport=None,
-                 clock=lambda: int(time.time()), monotonic=time.monotonic, timeout=5.0, authorization_issuer=None):
+                 clock=lambda: int(time.time()), monotonic=time.monotonic, timeout=_DEFAULT_TIMEOUT, authorization_issuer=None):
+        # HTTP入力からは受け取らない。HMAC認可・再送拒否・最大10秒は維持する。
+        if timeout is _DEFAULT_TIMEOUT:
+            timeout = float(os.environ.get('COLLECTION_RPC_TIMEOUT_SECONDS', '5'))
         if type(timeout) not in (float, int) or not 0 < timeout <= 10: reject()
         self.keys, self.ledger, self.generation_for = keys, ledger, generation_for
         self.transport = transport if transport is not None else DeniedRPCTransport()

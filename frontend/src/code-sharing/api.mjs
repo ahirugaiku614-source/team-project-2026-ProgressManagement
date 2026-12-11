@@ -16,6 +16,7 @@ export const explanations = {
   PROVISIONING_RETIRED: 'この作業環境は終了済みです。新しい作業環境を準備してください。',
   PROVISIONING_CONFLICT: '作業環境の配備状態が競合しました。現在の状態を再確認してください。',
   PROVISIONING_UNAVAILABLE: '自動作業環境の配備に失敗しました。既存の作業データ・未提出変更は保持されています。再確認してください。',
+  PROVISIONING_RESULT_UNKNOWN: '配備の結果を確認できません。処理済みの可能性があるため再配備せず、状態を確認してください。作業データは保持されています。',
   PROVISIONING_INTERRUPTED: 'サーバー再起動等で作業環境の配備が中断されました。再確認または再配備を実行してください。',
   AUTHENTICATION_REQUIRED: 'ログインし直してください。',
   REVIEW_FORBIDDEN: '担当・チーム所属・操作権限を確認してください。',

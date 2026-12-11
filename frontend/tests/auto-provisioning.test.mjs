@@ -18,12 +18,101 @@ function makeStorage() {
   }
 }
 
+test('期限切れの編集セッションでは最新版要求も新しい準備記録も作らない', async () => {
+  let clock = Date.parse('2026-12-11T00:00:00Z'), preparationWrites = 0
+  const state = initialState(), storage = makeStorage()
+  Object.assign(state, { me: { id: 1 }, membership: true, teamId: 1, projectId: 1, taskId: 1,
+    basis: { id: B1, workspace_id: W1, state: 'ACTIVE' } })
+  const request = async (path, options = {}) => {
+    if (path.endsWith('/editing-sessions')) return { session_id: S1, expires_at: new Date(clock + 1000).toISOString() }
+    if (path.endsWith('/work-bases/environment') && options.method === 'POST') {
+      preparationWrites++; throw new Error('期限切れ要求を送らない')
+    }
+    throw new Error('予期しないAPI')
+  }
+  const model = createWorkflow({ request, state, storage, now: () => clock, makeId: () => B2 })
+  await model.connectSession(); clock += 2000
+  await model.prepareEnvironment(true)
+  assert.equal(preparationWrites, 0)
+  assert.equal(storage.getItem('changes:v1:1:1:1:1:environment'), null)
+  assert.equal(state.sessionConnected, false)
+  assert.match(state.error, /編集セッション/)
+  model.dispose()
+})
+
+test('期限切れ拒否でも過去の結果不明な準備記録を保持する', async () => {
+  let clock = Date.parse('2026-12-11T00:00:00Z')
+  const state = initialState(), storage = makeStorage(), key = 'changes:v1:1:1:1:1:environment'
+  Object.assign(state, { me: { id: 1 }, membership: true, teamId: 1, projectId: 1, taskId: 1,
+    basis: { id: B1, workspace_id: W1, state: 'ACTIVE' } })
+  const old = JSON.stringify({ request_id: B2, previous_basis_id: B1 }); storage.setItem(key, old)
+  const model = createWorkflow({ state, storage, now: () => clock, request: async path => {
+    assert.ok(path.endsWith('/editing-sessions'))
+    return { session_id: S1, expires_at: new Date(clock + 1000).toISOString() }
+  } })
+  await model.connectSession(); clock += 2000; await model.prepareEnvironment(true)
+  assert.equal(storage.getItem(key), old)
+  model.dispose()
+})
+
+test('期限切れの編集セッションでは許可発行も収集要求も記録も開始しない', async () => {
+  let clock = Date.parse('2026-12-11T00:00:00Z'), unsafeCalls = 0
+  const state = initialState(), storage = makeStorage()
+  Object.assign(state, { me: { id: 1 }, membership: true, teamId: 1, projectId: 1, taskId: 1,
+    basis: { id: B1, workspace_id: W1, state: 'ACTIVE' } })
+  const model = createWorkflow({ state, storage, now: () => clock, request: async path => {
+    if (path.endsWith('/editing-sessions')) return { session_id: S1, expires_at: new Date(clock + 1000).toISOString() }
+    unsafeCalls++; throw new Error('期限切れの変更操作は禁止')
+  } })
+  await model.connectSession(); clock += 2000; await model.collect()
+  assert.equal(unsafeCalls, 0); assert.equal(storage.getItem('changes:v1:1:1:1:1'), null)
+  assert.equal(state.sessionConnected, false)
+  model.dispose()
+})
+
+test('配備の120秒照会終了後も読取りで再確認でき、POSTを再送しない', async () => {
+  const state = initialState()
+  Object.assign(state, { me: { id: 1 }, membership: true, teamId: 1, projectId: 1, taskId: 1,
+    basis: { id: B1, workspace_id: W1, state: 'ACTIVE' } })
+  let ready = false, reads = 0, writes = 0, waits = 0
+  const request = async (path, options = {}) => {
+    if (options.method && options.method !== 'GET') { writes++; throw new Error('再送は禁止') }
+    if (path.endsWith('/work-bases/current')) return { basis: state.basis }
+    if (path.endsWith('/work-bases/environment')) {
+      reads++
+      return { provisioning_enabled: true, provisioning_state: ready ? 'READY' : 'PROVISIONING',
+        auto_connect_ready: ready, provisioning_reason: null }
+    }
+    throw new Error('予期しないAPI')
+  }
+  const model = createWorkflow({ request, state, storage: makeStorage() })
+  await model.refreshWork()
+  // 実時間だけを進める。認可・HTTP期限・製品の照会回数は変更しない。
+  const original = globalThis.setTimeout
+  globalThis.setTimeout = (fn, ms, ...args) => {
+    if (ms === 3000) { waits++; queueMicrotask(() => fn(...args)); return {} }
+    return original(fn, ms, ...args)
+  }
+  try { await model.ensureEditorConnection() }
+  finally { globalThis.setTimeout = original }
+  assert.equal(waits, 40)
+  assert.equal(state.environment.provisioning_state, 'PROVISIONING')
+  assert.equal(writes, 0)
+  ready = true
+  await model.refreshWork()
+  assert.equal(state.environment.provisioning_state, 'READY')
+  assert.equal(reads, 42)
+  assert.equal(writes, 0)
+  model.dispose()
+})
+
 test('provisioningStatusLabelは準備中・接続可能・失敗・再確認を正しく表示する', () => {
   assert.equal(provisioningStatusLabel({ busy: true, operation: 'ENVIRONMENT', environment: null }), '準備中')
   assert.equal(provisioningStatusLabel({ busy: false, environment: { provisioning_state: 'PROVISIONING' } }), '準備中')
   assert.equal(provisioningStatusLabel({ busy: false, environment: { provisioning_state: 'READY', auto_connect_ready: true } }), '接続可能')
   assert.equal(provisioningStatusLabel({ busy: false, environment: { provisioning_state: 'FAILED' } }), '失敗')
   assert.equal(provisioningStatusLabel({ busy: false, environment: { provisioning_state: 'NOT_PROVISIONED' } }), '再確認')
+  assert.equal(provisioningStatusLabel({ busy: false, environment: { provisioning_state: 'PROVISIONING', provisioning_reason: 'PROVISIONING_RESULT_UNKNOWN' } }), '結果を確認中')
 })
 
 test('Phase 3: prepareEnvironment後にauto_connect_readyなら自動で編集セッションとcode-server接続を確立する', async () => {
