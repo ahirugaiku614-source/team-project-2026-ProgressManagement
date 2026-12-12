@@ -22,6 +22,8 @@ AUTH_LEASE_SECONDS=1.5
 AUTH_CHECK_WORKERS=8
 CLIENT_CLOSE_TIMEOUT=0.3
 MAX_UPSTREAM_HANDSHAKES=8
+# One complete browser message after WebSocket fragment reassembly.
+BROWSER_MESSAGE_LIMIT = 1152 * 1024
 _auth_check_pool=ThreadPoolExecutor(max_workers=AUTH_CHECK_WORKERS,thread_name_prefix='editor-auth')
 _auth_check_slots=threading.BoundedSemaphore(AUTH_CHECK_WORKERS)
 
@@ -283,7 +285,7 @@ class SocketGateway:
                         message=await client.receive()
                         if message['type']=='websocket.disconnect':return
                         value=message.get('text') if message.get('text') is not None else message.get('bytes')
-                        if not isinstance(value,(str,bytes)) or len(value.encode() if isinstance(value,str) else value)>1024*1024:raise GatewayDenied()
+                        if not isinstance(value,(str,bytes)) or len(value.encode() if isinstance(value,str) else value)>BROWSER_MESSAGE_LIMIT:raise GatewayDenied()
                         await upstream.send(value)
                 async def inward():
                     async for message in upstream:

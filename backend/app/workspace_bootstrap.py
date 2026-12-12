@@ -280,7 +280,7 @@ def socket_gateway_main():
     parser.add_argument('--approved-isolated',action='store_true')
     args=parser.parse_args()
     if not args.approved_isolated or sys.platform!='linux' or os.geteuid()==0:reject()
-    from app.editor_socket_gateway import SocketGateway,FixedLeaseCheck,create_app
+    from app.editor_socket_gateway import BROWSER_MESSAGE_LIMIT,SocketGateway,FixedLeaseCheck,create_app
     import uvicorn
     config=json.loads(private_bytes(args.settings,65536))
     routes_file=config.get('routes_file')
@@ -296,7 +296,7 @@ def socket_gateway_main():
     gateway=SocketGateway(config['targets'],config['origin'],FixedLeaseCheck(manager_endpoint),
         enabled=True,upstream_cookie_names=config.get('upstream_cookie_names',[]),target_resolver=resolver)
     uvicorn.run(create_app(gateway),host='0.0.0.0',port=8090,access_log=False,log_level='warning',
-                limit_concurrency=32,ws_max_size=1024*1024,ws_max_queue=8)
+                limit_concurrency=32,ws_max_size=BROWSER_MESSAGE_LIMIT,ws_max_queue=8)
 
 
 if __name__=='__main__':

@@ -9,7 +9,7 @@ import threading
 import time
 import unittest
 from unittest.mock import patch
-from app.editor_socket_gateway import FixedLeaseCheck,SocketGateway
+from app.editor_socket_gateway import BROWSER_MESSAGE_LIMIT,FixedLeaseCheck,SocketGateway
 from app import models
 from app.submissions import token_digest
 from app.synthetic_auth import SyntheticAuth,password_record
@@ -35,6 +35,7 @@ class Client:
 class SocketGatewayTests(unittest.IsolatedAsyncioTestCase):
     def gateway(self,check,**options):
         self.connected=[]
+        self.forwarded=[]
         @asynccontextmanager
         async def connect(endpoint,**kwargs):
             self.connected.append((endpoint,kwargs))
@@ -42,10 +43,28 @@ class SocketGatewayTests(unittest.IsolatedAsyncioTestCase):
                 subprotocol=None
                 def __aiter__(self):return self
                 async def __anext__(self):await asyncio.Event().wait()
-                async def send(self,value):pass
+                async def send(inner,value):self.forwarded.append(value)
             yield Upstream()
         return SocketGateway({WORKSPACE:'ws://member-a:8080'},'https://team.example',check,
                              enabled=True,connector=connect,interval=0.01,**options)
+
+    async def test_browser_message_limits_and_upstream_queue(self):
+        from unittest.mock import AsyncMock
+        for value, allowed in [(bytes(1069816), True), (bytes(BROWSER_MESSAGE_LIMIT), True),
+                               (bytes(BROWSER_MESSAGE_LIMIT+1), False),
+                               ('界' * (BROWSER_MESSAGE_LIMIT//3 + 1), False)]:
+            with self.subTest(size=len(value), allowed=allowed):
+                gateway=self.gateway(lambda *_:True)
+                client=Client()
+                key='text' if isinstance(value,str) else 'bytes'
+                client.receive=AsyncMock(side_effect=[{'type':'websocket.receive',key:value},
+                                                      {'type':'websocket.disconnect'}])
+                await asyncio.wait_for(gateway.proxy(client,WORKSPACE,'socket'),1)
+                self.assertEqual(len(self.forwarded), int(allowed))
+                if allowed:self.assertIs(self.forwarded[0],value)
+                else:self.assertIn(1008,client.closed)
+                self.assertEqual(self.connected[0][1]['max_size'],1024*1024)
+                self.assertEqual(self.connected[0][1]['max_queue'],8)
 
     async def test_revocation_closes_existing_connection(self):
         calls=[]
