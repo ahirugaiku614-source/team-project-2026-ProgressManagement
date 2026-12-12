@@ -126,10 +126,10 @@ export function createWorkflow({ request, state = initialState(), storage = null
     } catch (error) { if (e === epoch) s.error = explain(error) }
     finally { if (e === epoch) s.loading = false }
   }
-  async function selectProject(id) {
+  async function selectProject(id, { includeReviews = true } = {}) {
     reset(); s.projectId = positiveId(id); s.taskId = null; s.reviews = []; s.offset = 0
     if (!s.projectId || !s.projects.some(p => p.id === s.projectId)) { s.projectId = null; return }
-    await loadReviews(0)
+    if (includeReviews) await loadReviews(0)
   }
   async function loadReviews(offset = s.offset) {
     if (!s.projectId || !s.membership) return
@@ -285,7 +285,8 @@ export function createWorkflow({ request, state = initialState(), storage = null
       s.error = explain({ code: s.environment.provisioning_reason || 'PROVISIONING_UNAVAILABLE' })
       return
     }
-    await reprovisionEnvironment()
+    if (provState === 'NOT_PROVISIONED' && !s.environment.provisioning_reason) await reprovisionEnvironment()
+    else s.error = '配備状態を確認できません。コード共有とレビューで準備結果を確認してください。'
   }
   async function autoConnectEditor(e) {
     if (sessionSource || !active() || s.journal?.pending || s.environment?.auto_connect_ready !== true) return false

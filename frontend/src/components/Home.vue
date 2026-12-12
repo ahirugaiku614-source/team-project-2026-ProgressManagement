@@ -51,15 +51,26 @@
       </button>
 
       <!-- エディタ -->
+      <label v-if="editorChoices.length > 1">
+        編集する担当タスク
+        <select v-model="editorChoice" :disabled="editorBusy">
+          <option value="">選択してください</option>
+          <option v-for="task in editorChoices" :key="task.id" :value="task.id">
+            {{ task.teamName }} / {{ task.projectName }} / {{ task.title }}
+          </option>
+        </select>
+      </label>
       <button
         class="editor-button"
+        :disabled="editorBusy || taskLoading"
         @click="goToEditor"
       >
         <span>エディタへ</span>
-        <span class="small-text">コードの作成・編集</span>
+        <span class="small-text">{{ editorTarget?.title || "コードの作成・編集" }}</span>
       </button>
 
       <!-- 左下の設定・ログアウトボタン -->
+      <p v-if="editorNotice" role="status">{{ editorNotice }}</p>
       <div class="bottom-buttons">
         <button class="setting-button">
           設定
@@ -306,6 +317,7 @@
             <button
               class="quick-card"
               @click="goToEditor"
+              :disabled="editorBusy || taskLoading"
             >
               <span class="quick-icon">⌨</span>
               <strong>コード編集</strong>
@@ -360,10 +372,11 @@
 
 
 <script setup>
-import { computed, onMounted, ref } from "vue";
+import { computed, onMounted, onBeforeUnmount, ref } from "vue";
 import { useRouter } from "vue-router";
 import { getCurrentUser, getTeams, getProjects, getTasks, filterMyTasks, calculateProgress, STATUS_LABELS, STATUS_COLORS } from "../services/taskApi";
-import { buildCodeSharingEditorRoute } from "../services/editorNavigation.mjs";
+import { createBrowserWorkflow } from "../code-sharing/browserWorkflow";
+import { homeEditorChoices, prepareHomeEditor } from "../services/editorNavigation.mjs";
 import { logoutCurrentUser } from "../services/logout";
 
 import { auth } from "../firebase";
@@ -671,8 +684,59 @@ function goToSchedule() {
 
 
 // エディタ画面へ移動
-function goToEditor() {
-  router.push(buildCodeSharingEditorRoute(myTasks.value, nearestTask.value));
+const editorBusy = ref(false);
+const editorChoice = ref("");
+const editorChoices = computed(() => homeEditorChoices(myTasks.value, nearestTask.value));
+const editorTarget = computed(() => editorChoices.value.length === 1 ? editorChoices.value[0]
+  : editorChoices.value.find(task => task.id === editorChoice.value));
+const editorNotice = ref("");
+let editorModel, editorWindow, editorUser;
+onBeforeUnmount(() => { editorModel?.dispose(); editorModel = null; });
+
+async function goToEditor() {
+  if (editorBusy.value || taskLoading.value) return;
+  const target = editorTarget.value;
+  const user = auth.currentUser;
+  if (!target || !user) {
+    editorNotice.value = !user ? "ログインしてください。" : taskError.value ||
+      (editorChoices.value.length > 1 ? "編集する担当タスクを選択してください。" : "開ける担当タスクがありません。");
+    return;
+  }
+  if (editorUser === user && editorWindow && !editorWindow.closed && editorModel?.state.editorUrl &&
+      editorModel.state.taskId === target.id && editorModel.state.teamId === target.teamId &&
+      editorModel.state.projectId === target.project_id) {
+    editorWindow.focus();
+    return;
+  }
+  // クリック中にタブを確保し、Homeで認可の定期更新を続ける。
+  const tab = window.open("about:blank", "_blank");
+  if (!tab) { editorNotice.value = "エディターを開くには、このサイトのポップアップを許可してください。"; return; }
+  tab.opener = null;
+  tab.document.title = "エディターを準備しています";
+  tab.document.body.textContent = "エディターを準備しています。";
+  editorModel?.dispose();
+  const model = createBrowserWorkflow(() => !tab.closed && auth.currentUser === user ? user : null);
+  editorModel = model;
+  editorBusy.value = true;
+  editorNotice.value = "エディターを準備しています。";
+  const current = () => editorModel === model && !tab.closed && auth.currentUser === user &&
+    editorTarget.value === target;
+  try {
+    const url = await prepareHomeEditor(model, target, current);
+    if (url && current()) {
+      tab.location.replace(url);
+      editorWindow = tab;
+      editorUser = user;
+      editorNotice.value = "エディターを開きました。接続を維持するため、このHome画面を開いたままにしてください。";
+      return;
+    }
+    editorNotice.value = model.state.error || "対象タスクの担当・所属・準備状態を確認してください。";
+  } catch {
+    editorNotice.value = "エディターへの接続を確認できません。コード共有とレビューで準備結果を確認してください。";
+  } finally {
+    editorBusy.value = false;
+    if (editorWindow !== tab) { tab.close(); model.dispose(); }
+  }
 }
 
 

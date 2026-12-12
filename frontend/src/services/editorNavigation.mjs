@@ -3,6 +3,25 @@ const positiveInt = (value) => {
   return Number.isInteger(num) && num > 0 ? num : null;
 };
 
+export async function prepareHomeEditor(model, target, current) {
+  const state = model.state
+  const available = () => current() && !state.error
+  const team = positiveInt(target.teamId ?? target.team_id)
+  const project = positiveInt(target.project_id)
+  const task = positiveInt(target.id)
+  await model.bootstrap()
+  if (!available() || !state.me || !state.teams.some(row => row.id === team)) return
+  await model.selectTeam(team)
+  if (!available() || !state.membership || !state.tasks.some(row =>
+    row.id === task && row.project_id === project && row.status !== 'DONE')) return
+  await model.selectProject(project, { includeReviews: false })
+  if (!available() || state.projectId !== project) return
+  await model.selectTask(task)
+  if (!available() || state.taskId !== task) return
+  await model.ensureEditorConnection()
+  if (available()) return state.editorUrl
+}
+
 /**
  * ホーム画面のエディター導線から優先的に開く担当タスクを選ぶ。
  * 期限が近い未完了タスクを優先し、なければプロジェクト設定済みの担当タスクを選ぶ。
@@ -18,6 +37,14 @@ export function pickEditorTargetTask(tasks, preferredTask = null) {
   );
   if (isEligible(preferredTask)) return preferredTask;
   return list.find(isEligible) || null;
+}
+
+// 同順位の担当タスクは一覧の偶然の並びで開かず、Homeで選べるようにする。
+export function homeEditorChoices(tasks, preferredTask) {
+  const eligible = tasks.filter(task => pickEditorTargetTask([task]) === task)
+  const first = pickEditorTargetTask(eligible, preferredTask)
+  if (!first) return []
+  return eligible.filter(task => (task.due_date || null) === (first.due_date || null))
 }
 
 /**

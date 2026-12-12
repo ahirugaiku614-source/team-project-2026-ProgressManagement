@@ -1,8 +1,9 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
 import fs from 'node:fs'
+import vm from 'node:vm'
 import { fileURLToPath } from 'node:url'
-import { buildCodeSharingEditorRoute, pickEditorTargetTask } from '../src/services/editorNavigation.mjs'
+import { buildCodeSharingEditorRoute, pickEditorTargetTask, prepareHomeEditor, homeEditorChoices } from '../src/services/editorNavigation.mjs'
 import { createWorkflow } from '../src/code-sharing/workflow.mjs'
 
 test('buildCodeSharingEditorRoute: nearestTaskがあれば対象チーム・プロジェクト・タスクを引き渡す', () => {
@@ -83,6 +84,58 @@ function setupWorkflowWithState({ basis = null, env, tasks = [{ id: 10, assignee
   })
   return { model, calls }
 }
+
+const homeTask = { id: 10, teamId: 2, project_id: 5, assignee_id: 1, status: 'TODO' }
+test('Homeの連打で準備が重複せず、認可後に開いたタブへ遷移する', async () => {
+  const home = fs.readFileSync(new URL('../src/components/Home.vue', import.meta.url), 'utf8')
+  const code = home.slice(home.indexOf('async function goToEditor()'), home.indexOf('// ログアウト機能'))
+  let complete, prepares = 0, tabs = 0
+  const targetUrl = '/code-server/22222222-2222-4222-8222-222222222222/'
+  const tab = { closed: false, document: { body: {} }, location: { replace: url => { tab.url = url } } }
+  const scope = vm.createContext({
+    editorBusy: { value: false }, editorModel: null, editorWindow: null, editorUser: null,
+    taskLoading: { value: false }, editorTarget: { value: homeTask }, editorNotice: { value: '' },
+    auth: { currentUser: {} }, window: { open: () => { tabs++; return tab } },
+    createBrowserWorkflow: () => ({ state: {}, dispose() {} }),
+    prepareHomeEditor: () => { prepares++; return new Promise(resolve => { complete = resolve }) },
+  })
+  vm.runInContext(code, scope)
+  const first = scope.goToEditor()
+  await scope.goToEditor()
+  assert.equal(tabs, 1)
+  assert.equal(prepares, 1)
+  assert.equal(tab.opener, null)
+  complete(targetUrl)
+  await first
+  assert.equal(tab.url, targetUrl)
+  assert.equal(scope.editorBusy.value, false)
+})
+test('Homeは期限優先を維持し、同期限と期限なしの曖昧な候補を返す', () => {
+  const first = { ...homeTask, due_date: '2026-12-13' }
+  const same = { ...first, id: 20 }
+  assert.deepEqual(homeEditorChoices([first, same, homeTask], first), [first, same])
+  assert.deepEqual(homeEditorChoices([homeTask, { ...homeTask, id: 20 }], null).map(t => t.id), [10, 20])
+  assert.deepEqual(homeEditorChoices([], null), [])
+})
+for (const ready of [false, true]) {
+  test('Homeから対象タスクのEditorへ直接接続 ready=' + ready, async () => {
+    const { model, calls } = setupWorkflowWithState({ tasks: [homeTask],
+      basis: ready ? { id: '11111111-1111-4111-8111-111111111111', state: 'ACTIVE', workspace_id: '22222222-2222-4222-8222-222222222222' } : null,
+      env: { prepare_enabled: true, provisioning_enabled: true, provisioning_state: ready ? 'READY' : 'NOT_PROVISIONED', auto_connect_ready: ready } })
+    assert.equal(await prepareHomeEditor(model, homeTask, () => true), '/code-server/22222222-2222-4222-8222-222222222222/')
+    assert.equal(calls.filter(c => c.method === 'POST' && c.path.endsWith('/work-bases/environment')).length, ready ? 0 : 1)
+    assert.equal(calls.some(c => c.path.includes('change-requests')), false)
+    model.dispose()
+  })
+}
+test('Homeで対象変更・担当不一致・プロジェクト不一致なら準備を送信しない', async () => {
+  for (const [task, current] of [[homeTask, false], [{ ...homeTask, assignee_id: 9 }, true], [{ ...homeTask, project_id: 7 }, true]]) {
+    const { model, calls } = setupWorkflowWithState({ tasks: [task], env: {} })
+    assert.equal(await prepareHomeEditor(model, homeTask, () => current), undefined)
+    assert.equal(calls.some(c => c.method === 'POST'), false)
+    model.dispose()
+  }
+})
 
 test('ensureEditorConnection: 未準備タスクでは作業環境準備・自動配備・自動接続まで進む', async () => {
   const { model, calls } = setupWorkflowWithState({
