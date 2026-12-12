@@ -20,14 +20,23 @@ def render_dynamic(template, workspaces):
     seen_up = set()
     auth_blocks = []
     route_blocks = []
+    upstream_blocks = []
     for idx, (ws_id, upstream) in enumerate(workspaces):
         if str(UUID(ws_id)) != ws_id or ws_id in seen_ws:
             raise ValueError('Distinct canonical workspace UUIDs required')
-        if not isinstance(upstream, str) or not _SAFE_UPSTREAM_RE.match(upstream) or upstream in seen_up:
+        if not isinstance(upstream, str) or not _SAFE_UPSTREAM_RE.fullmatch(upstream) or upstream in seen_up:
             raise ValueError('Distinct validated internal upstream required')
         seen_ws.add(ws_id)
         seen_up.add(upstream)
         tag = f'dyn_{idx}'
+        pool = 'editor_' + UUID(ws_id).hex
+        upstream_blocks.append(
+            f'  upstream {pool} {{\n'
+            f'    zone {pool} 64k;\n'
+            f'    resolver 127.0.0.11 valid=5s ipv6=off;\n'
+            f'    server {upstream} resolve;\n'
+            f'  }}\n'
+        )
         auth_blocks.append(
             f'    location = /_editor_{tag}_auth {{\n'
             f'      internal;\n'
@@ -46,7 +55,7 @@ def render_dynamic(template, workspaces):
             f'      error_page 418 = @{tag}_socket;\n'
             f'      if ($http_upgrade = websocket) {{ return 418; }}\n'
             f'      auth_request /_editor_{tag}_auth;\n'
-            f'      proxy_pass http://{upstream}/;\n'
+            f'      proxy_pass http://{pool}/;\n'
             f'      proxy_http_version 1.1;\n'
             f'      proxy_set_header Host $host;\n'
             f'      proxy_set_header Upgrade $http_upgrade;\n'
@@ -70,6 +79,10 @@ def render_dynamic(template, workspaces):
     if marker_start not in template or marker_end not in template:
         raise ValueError('Template markers not found')
     prefix = template.split(marker_start, 1)[0]
+    marker = '  upstream backend_upstream {'
+    if prefix.count(marker) != 1:
+        raise ValueError('HTTP upstream marker not found')
+    prefix = prefix.replace(marker, ''.join(upstream_blocks) + marker)
     suffix = marker_end + template.split(marker_end, 1)[1]
     dynamic_body = '\n'.join(auth_blocks + route_blocks)
     return prefix + (dynamic_body + '\n' if dynamic_body else '') + suffix

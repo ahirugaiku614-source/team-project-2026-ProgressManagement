@@ -74,14 +74,29 @@ def _authorized(db,row):
     return basis
 
 
-def process_one(provisioner,db,*,stop_requested=lambda:False):
+def require_original_request(db, row, request_id):
+    operation = db.query(models.WorkEnvironmentOperation).filter_by(
+        request_id=request_id, member_id=row.member_id, team_id=row.team_id,
+        project_id=row.project_id, task_id=row.task_id, result_basis_id=row.basis_id,
+        state='CONFIRMED').one_or_none()
+    if operation is None or row.state != 'PROVISIONING' or row.failure_code != UNKNOWN:
+        raise AuthorizationDenied()
+
+
+def process_one(provisioner,db,*,stop_requested=lambda:False, recovery=None):
     """一件だけ進める。着手後の例外や応答喪失ではPROVISIONを再送しない。"""
     with execution_lock(db) as acquired:
         if not acquired or stop_requested():return False
         rows=db.query(models.WorkWorkspaceProvisioning).filter_by(state='PROVISIONING')
-        row=rows.filter_by(failure_code=QUEUED).order_by(models.WorkWorkspaceProvisioning.created_at).first()
-        if row is None:
-            row=rows.filter(models.WorkWorkspaceProvisioning.failure_code.in_((IN_FLIGHT,UNKNOWN))).order_by(models.WorkWorkspaceProvisioning.updated_at).first()
+        if recovery is not None:
+            workspace, request_id = recovery
+            row = rows.filter_by(workspace_id=workspace, failure_code=UNKNOWN).one_or_none()
+            if row is not None:
+                require_original_request(db, row, request_id)
+        else:
+            row=rows.filter_by(failure_code=QUEUED).order_by(models.WorkWorkspaceProvisioning.created_at).first()
+            if row is None:
+                row=rows.filter(models.WorkWorkspaceProvisioning.failure_code.in_((IN_FLIGHT,UNKNOWN))).order_by(models.WorkWorkspaceProvisioning.updated_at).first()
         if row is None:return False
         workspace=row.workspace_id;phase=row.failure_code
         identity={k:getattr(row,k) for k in ('workspace_id','basis_id','member_id','team_id','project_id','task_id','source_generation')}
@@ -109,6 +124,8 @@ def process_one(provisioner,db,*,stop_requested=lambda:False):
             if phase==QUEUED:
                 runtime=provisioner.driver.provision(spec)
             else:
+                if recovery is not None:
+                    provisioner.driver.recover(spec, request_id)
                 lookup=getattr(provisioner.driver,'lookup',None)
                 runtime=lookup(spec) if lookup else None
             if runtime is None:raise ValueError('Provisioning evidence unavailable')
@@ -118,6 +135,8 @@ def process_one(provisioner,db,*,stop_requested=lambda:False):
             validate_container_name(runtime.container_name)
             db.expire_all();row=db.get(models.WorkWorkspaceProvisioning,workspace,populate_existing=True)
             basis=_authorized(db,row)
+            if recovery is not None:
+                require_original_request(db, row, request_id)
             binding={k:getattr(spec,k) for k in ('workspace_id','basis_id','member_id','team_id','project_id','task_id','source_generation')}
             if any(getattr(row,k)!=v for k,v in binding.items()):raise AuthorizationDenied()
             # 終了/別処理の確定結果を、古いORM状態で上書きしない。

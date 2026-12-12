@@ -66,13 +66,19 @@ def _positive_int(value):
 
 
 def validate_provision_request(request, now):
-    if not isinstance(request, dict) or set(request) != {
+    if not isinstance(request, dict):
+        reject()
+    fields = {
         'version', 'operation', 'workspace_id', 'basis_id',
         'member_id', 'team_id', 'project_id', 'task_id',
         'source_generation', 'issued_at', 'expires_at', 'nonce', 'authorization',
-    }:
+    }
+    if request.get('operation') == 'RECOVER':
+        fields.add('request_id')
+        uuid_text(request.get('request_id'))
+    if set(request) != fields:
         reject()
-    if request['version'] != 1 or request['operation'] not in ('PROVISION', 'VERIFY', 'RETIRE', 'LOOKUP'):
+    if request['version'] != 1 or request['operation'] not in ('PROVISION', 'VERIFY', 'RETIRE', 'LOOKUP', 'RECOVER'):
         reject()
     for name in ('workspace_id', 'basis_id', 'nonce'):
         uuid_text(request[name])
@@ -149,6 +155,9 @@ class ProvisionerRPCServer:
                 payload.update(editor_upstream=validate_internal_upstream(runtime.editor_upstream),
                     collector_endpoint=validate_internal_socket_path(runtime.collector_endpoint),
                     container_name=validate_container_name(runtime.container_name))
+        elif op == 'RECOVER':
+            self.executor.recover(req)
+            payload = {'workspace_id': req['workspace_id'], 'request_id': req['request_id']}
         elif op == 'VERIFY':
             alive = bool(self.executor.verify_alive(req))
             payload = {'workspace_id': req['workspace_id'], 'alive': alive}
@@ -170,7 +179,7 @@ class RemoteProvisionerDriver:
         self.issuer = ProvisionerAuthorizationIssuer(auth_key)
         self.clock = clock
 
-    def _call(self, operation, workspace_id, basis_id, member_id, team_id, project_id, task_id, source_generation):
+    def _call(self, operation, workspace_id, basis_id, member_id, team_id, project_id, task_id, source_generation, *, request_id=None):
         now = int(self.clock())
         nonce = str(uuid4())
         req = {
@@ -188,12 +197,14 @@ class RemoteProvisionerDriver:
             'nonce': nonce,
             'authorization': '',
         }
+        if request_id is not None:
+            req['request_id'] = str(UUID(request_id))
         req['authorization'] = self.issuer.issue(req)
         from app.submission_uds import UnixSocketTransport
         raw_frame = pack(req, self.keys.request_key, REQUEST_DOMAIN, MAX_FRAME)
         if isinstance(self.transport, UnixSocketTransport):
             max_to = getattr(self.transport, 'max_timeout', 10)
-            rpc_timeout = max_to if operation == 'PROVISION' else min(10, max_to)
+            rpc_timeout = max_to if operation in ('PROVISION', 'RECOVER') else min(10, max_to)
             raw_reply = self.transport.exchange(
                 raw_frame, timeout=rpc_timeout, max_response=MAX_FRAME + 4,
                 distinguish_timeout=(operation == 'PROVISION'),
@@ -233,6 +244,13 @@ class RemoteProvisionerDriver:
         if reply.get('ready') is not True:return None
         return ProvisionedRuntime(validate_internal_upstream(reply.get('editor_upstream')),
             validate_internal_socket_path(reply.get('collector_endpoint')),validate_container_name(reply.get('container_name')))
+
+    def recover(self, spec, request_id):
+        reply = self._call('RECOVER', spec.workspace_id, spec.basis_id, spec.member_id,
+                           spec.team_id, spec.project_id, spec.task_id, spec.source_generation,
+                           request_id=request_id)
+        if (reply.get('workspace_id'), reply.get('request_id')) != (spec.workspace_id, request_id):
+            raise ProviderUnavailable('Recovery response mismatch')
 
     def retire(self, row):
         self._call(
