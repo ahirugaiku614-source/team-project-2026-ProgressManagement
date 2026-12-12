@@ -1,0 +1,8 @@
+# The provisioner passes /opt/team-extensions as the user extension scan root.
+# Built-in workspace extensions remain in the upstream VS Code installation.
+FROM codercom/code-server:4.145.2@sha256:aaad9c5f5ecb70713188e8466060f186b08bd328cd3e1bcffc4a2a2dca33c14b
+USER root
+RUN install -d -o root -g root -m 0555 /opt/team-extensions \
+    && printf '[]\n' > /opt/team-extensions/extensions.json \
+    && chmod 0444 /opt/team-extensions/extensions.json
+USER 1000

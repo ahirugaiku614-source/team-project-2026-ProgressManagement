@@ -94,7 +94,7 @@ class DockerRuntimeExecutor:
         self._monotonic=monotonic
         self.prefix = validate_container_name(settings.get('container_prefix', 'phase1-auto'))
         self.network = validate_container_name(settings['docker_network'])
-        self.editor_image = str(settings['editor_image'])
+        self.editor_image = str(settings.get('standard_editor_image', 'team-editor-standard:4.145.2-r1'))
         self.workspaces_root = Path(settings['workspaces_root'])
         self.host_workspaces_root = Path(settings.get('host_workspaces_root', settings['workspaces_root']))
         self.workspaces_roots_by_member = {
@@ -155,7 +155,10 @@ class DockerRuntimeExecutor:
         rows=json.loads(result.stdout)
         if len(rows)!=2:return None
         uid=self._member_uid(req['member_id'])
-        for row,name,image in zip(rows,names,(self.editor_image,self.collector_image)):
+        editor_image = rows[0].get('Config', {}).get('Image')
+        if not editor_image or editor_image not in (self.editor_image, self.settings.get('editor_image')):
+            return None
+        for row,name,image in zip(rows,names,(editor_image,self.collector_image)):
             if (row.get('Name')!='/'+name or not row.get('State',{}).get('Running')
                     or row.get('Config',{}).get('Image')!=image
                     or row['Config'].get('User')!=f'{uid}:{uid}'
@@ -169,12 +172,12 @@ class DockerRuntimeExecutor:
         if not proof.exists():return None
         # routeファイルだけではreload完了の証拠にならない。全処理後の完了記録も照合する。
         data=private_bytes(str(proof),4096) if sys.platform=='linux' else proof.read_bytes()
-        if json.loads(data)!=self._receipt_body(req,runtime):return None
-        self._await_readiness(req,runtime)
+        if json.loads(data)!=self._receipt_body(req,runtime,editor_image):return None
+        self._await_readiness(req,runtime,editor_image)
         return runtime
 
-    def _receipt_body(self,req,runtime):
-        return {'version':1,'binding':self._binding(req),'editor_image':self.editor_image,
+    def _receipt_body(self,req,runtime,editor_image=None):
+        return {'version':1,'binding':self._binding(req),'editor_image':editor_image or self.editor_image,
                 'collector_image':self.collector_image,'runtime':asdict(runtime)}
 
     def _publish_receipt(self,req,runtime):
@@ -237,7 +240,7 @@ class DockerRuntimeExecutor:
         self._remaining()
         return result
 
-    def _await_readiness(self,req,runtime):
+    def _await_readiness(self,req,runtime,editor_image=None):
         """HTTPと用途別HMACのUDS応答を確認する。収集・許可発行・台帳消費は行わない。"""
         if not self.collector_image or not self.readiness_client_container:
             raise ProviderUnavailable('Authenticated collector readiness is not configured')
@@ -249,7 +252,7 @@ class DockerRuntimeExecutor:
             if inspected.returncode==0:
                 rows=json.loads(inspected.stdout)
                 if len(rows)!=2:raise ProviderUnavailable('Runtime identity mismatch')
-                for row,name,image in zip(rows,names,(self.editor_image,self.collector_image)):
+                for row,name,image in zip(rows,names,(editor_image or self.editor_image,self.collector_image)):
                     if (row.get('Name')!='/'+name or row.get('Config',{}).get('Image')!=image
                             or row['Config'].get('User')!=f'{uid}:{uid}'
                             or row['Config'].get('Labels',{}).get('team.provisioning.binding')!=self._binding(req)
@@ -622,8 +625,9 @@ print('READY',end='')
             '--read-only',
             '--cap-drop', 'ALL',
             '--security-opt', 'no-new-privileges:true',
-            '--pids-limit', '128',
-            '--memory', '1536m',
+            '--pull', 'never',
+            '--pids-limit', '256',
+            '--memory', '2048m',
             '--cpus', '2.0',
             '--tmpfs', '/tmp:rw,noexec,nosuid,nodev,size=64m',
             '-e', 'HOME=/editor-data',

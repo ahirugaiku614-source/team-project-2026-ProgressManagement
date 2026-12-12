@@ -59,6 +59,12 @@ class ReceiptTests(unittest.TestCase):
             runtime=ProvisionedRuntime(upstream,f'/run/collector-auto/{ws}/socket/collect.sock',names[0])
             executor._publish_receipt(request,runtime)
             self.assertEqual(executor.lookup(request),runtime)
+            executor.settings['editor_image'] = executor.editor_image
+            executor.editor_image = 'new-standard-editor'
+            self.assertEqual(executor.lookup(request),runtime)
+            rows[0]['Config']['Image'] = executor.editor_image
+            self.assertIsNone(executor.lookup(request))
+            rows[0]['Config']['Image'] = executor.settings['editor_image']
             for field in ('member_id','project_id','task_id','team_id','source_generation'):
                 self.assertIsNone(executor.lookup({**request,field:request[field]+1}))
             rows[1]['Config']['Labels']={}
