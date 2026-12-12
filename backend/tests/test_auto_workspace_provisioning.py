@@ -337,6 +337,10 @@ class AutoWorkspaceProvisioningTests(unittest.TestCase):
                 self.assertEqual(rt.container_name, f'p1-auto-editor-{ws_id[:12]}')
 
                 run_cmd = next(c for c in commands if c[1] == 'run')
+                self.assertIn('team-editor-standard:4.145.2-r1', run_cmd)
+                self.assertNotIn('codercom/code-server:4.145.2', run_cmd)
+                self.assertEqual(run_cmd[run_cmd.index('--memory') + 1], f'{spec.editor_memory_mb}m')
+                self.assertEqual(run_cmd[run_cmd.index('--pids-limit') + 1], str(spec.editor_pids_limit))
                 self.assertIn('--read-only', run_cmd)
                 self.assertIn('--cap-drop', run_cmd)
                 self.assertIn('ALL', run_cmd)

@@ -36,10 +36,10 @@ def _canonical_uuid(value):
 @dataclass(frozen=True)
 class ProvisioningPolicy:
     max_per_member: int = 3
-    max_total: int = 20
+    max_total: int = 3
     editor_cpus: float = 2.0
-    editor_memory_mb: int = 1536
-    editor_pids_limit: int = 128
+    editor_memory_mb: int = 2048
+    editor_pids_limit: int = 256
     collector_cpus: float = 1.0
     collector_memory_mb: int = 192
     collector_pids_limit: int = 32

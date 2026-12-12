@@ -82,7 +82,7 @@ class ReadinessRegressionTests(unittest.TestCase):
     def test_collector_metadata_resolution_does_not_create_directories(self):
         with tempfile.TemporaryDirectory() as folder:
             root=Path(folder);collector=root/'absent-collector'
-            executor=DockerRuntimeExecutor({'docker_network':'fixture-network','editor_image':'editor-fixed',
+            executor=DockerRuntimeExecutor({'docker_network':'fixture-network','standard_editor_image':'editor-fixed',
                 'collector_image':'collector-fixed','workspaces_root':str(root/'workspaces'),
                 'runtime_root':str(root/'runtime'),'collector_root':str(collector),
                 'default_collector_keys_dir':str(root/'keys'),'default_task_folder_template':'tasks/{task_id}',
