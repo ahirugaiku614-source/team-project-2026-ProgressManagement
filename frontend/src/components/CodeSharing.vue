@@ -1,18 +1,14 @@
 <script setup>
-import { reactive, onMounted, onBeforeUnmount, watch } from 'vue'
+import { onMounted, onBeforeUnmount, watch } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import { onAuthStateChanged } from 'firebase/auth'
 import { auth } from '../firebase'
-import { createApi } from '../code-sharing/api.mjs'
-import { createWorkflow, initialState, positiveId } from '../code-sharing/workflow.mjs'
+import { createBrowserWorkflow } from '../code-sharing/browserWorkflow'
+import { positiveId } from '../code-sharing/workflow.mjs'
 import CodeSharingPanel from './CodeSharingPanel.vue'
 
-const route = useRoute(), router = useRouter(), state = reactive(initialState())
-const request = createApi({ base: import.meta.env.VITE_API_BASE_URL || '',
-  getToken: async () => auth.currentUser ? auth.currentUser.getIdToken() : null })
-let storage = null
-try { storage = window.sessionStorage } catch { /* 認証情報を別の場所へ保存する代替処理は作らない。 */ }
-const model = createWorkflow({ request, state, storage, confirm: message => window.confirm(message) })
+const route = useRoute(), router = useRouter()
+const model = createBrowserWorkflow(), state = model.state
 let routeRevision = 0, unsubscribe
 async function applyRoute() {
   const revision = ++routeRevision
