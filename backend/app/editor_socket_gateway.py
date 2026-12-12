@@ -23,7 +23,7 @@ AUTH_CHECK_WORKERS=8
 CLIENT_CLOSE_TIMEOUT=0.3
 MAX_UPSTREAM_HANDSHAKES=8
 # One complete browser message after WebSocket fragment reassembly.
-BROWSER_MESSAGE_LIMIT = 1152 * 1024
+BROWSER_MESSAGE_LIMIT = 2 * 1024 * 1024
 _auth_check_pool=ThreadPoolExecutor(max_workers=AUTH_CHECK_WORKERS,thread_name_prefix='editor-auth')
 _auth_check_slots=threading.BoundedSemaphore(AUTH_CHECK_WORKERS)
 

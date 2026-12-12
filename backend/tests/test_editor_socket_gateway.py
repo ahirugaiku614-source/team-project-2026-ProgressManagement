@@ -50,7 +50,9 @@ class SocketGatewayTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_browser_message_limits_and_upstream_queue(self):
         from unittest.mock import AsyncMock
-        for value, allowed in [(bytes(1069816), True), (bytes(BROWSER_MESSAGE_LIMIT), True),
+        self.assertEqual(BROWSER_MESSAGE_LIMIT, 2 * 1024 * 1024)
+        for value, allowed in [(bytes(1070979), True), (bytes(1290301), True),
+                               (bytes(BROWSER_MESSAGE_LIMIT), True),
                                (bytes(BROWSER_MESSAGE_LIMIT+1), False),
                                ('界' * (BROWSER_MESSAGE_LIMIT//3 + 1), False)]:
             with self.subTest(size=len(value), allowed=allowed):
