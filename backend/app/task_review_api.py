@@ -319,6 +319,15 @@ def get_gateway_environment(runtime=Depends(get_work_environment)):
     return runtime
 
 
+def require_current_editor_password(db, workspace_id, generation):
+    """切替待ちの旧認証情報では、新規接続・継続leaseの両方を拒否する。"""
+    pending = db.query(models.EditorPasswordSlot.id).filter_by(
+        workspace_id=workspace_id, generation=generation, state='PENDING_RESET',
+    ).first()
+    if pending:
+        raise PublicError(403, 'EDITOR_PASSWORD_UPDATE_PENDING')
+
+
 class ReviewInput(BaseModel):
     model_config = ConfigDict(extra='forbid')
     submission_id: UUID
@@ -529,6 +538,7 @@ def create_task_review_router(member_resolver):
         if session is None or session.basis_id != basis.id:raise PublicError(403, 'REVIEW_FORBIDDEN')
         target = lock_target(runtime.service.db, user, team_id, project_id, task_id)
         runtime.sessions.verify(target, session.id, basis.source_generation, prelocked_target=target)
+        require_current_editor_password(runtime.service.db, basis.workspace_id, basis.source_generation)
         token = secrets.token_urlsafe(32)
         from datetime import timedelta
         now = datetime.utcnow()
@@ -705,6 +715,7 @@ def create_task_review_router(member_resolver):
                     actor = db.get(models.User, session.member_id)
                     target = lock_target(db,actor,basis.team_id,basis.project_id,basis.task_id)
                     runtime.sessions.verify(target, session.id, basis.source_generation, prelocked_target=target)
+                require_current_editor_password(db, str(workspace_id), basis.source_generation)
             finally:
                 workspace_ms = (time.perf_counter() - workspace_started) * 1000
             # auth_request専用の読取り。cookie更新・収集・復旧は行わない。

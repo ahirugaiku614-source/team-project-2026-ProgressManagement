@@ -3,7 +3,7 @@ const positiveInt = (value) => {
   return Number.isInteger(num) && num > 0 ? num : null;
 };
 
-export async function prepareHomeEditor(model, target, current) {
+export async function prepareHomeEditor(model, target, current, beforeProvision) {
   const state = model.state
   const available = () => current() && !state.error
   const team = positiveInt(target.teamId ?? target.team_id)
@@ -18,6 +18,10 @@ export async function prepareHomeEditor(model, target, current) {
   if (!available() || state.projectId !== project) return
   await model.selectTask(task)
   if (!available() || state.taskId !== task) return
+  if (beforeProvision && state.environment?.provisioning_enabled &&
+      (state.basis?.state !== 'ACTIVE' || state.environment.provisioning_state === 'NOT_PROVISIONED')) {
+    if (!await beforeProvision() || !available()) return
+  }
   await model.ensureEditorConnection()
   if (available()) return state.editorUrl
 }

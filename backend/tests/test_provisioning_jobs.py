@@ -72,6 +72,88 @@ class DurableJobsTests(unittest.TestCase):
         self.db.expire_all();self.assertEqual(self.db.get(type(row),row.workspace_id).state,'READY')
         self.assertEqual(len(self.driver.provisioned),1)
 
+    def prepare_personal(self):
+        from app.editor_password_store import configure
+        for table in (models.EditorPasswordAccount, models.EditorPasswordSlot):
+            table.__table__.create(self.db.connection(), checkfirst=True)
+        configure(self.db,self.member.id,'fixture long passphrase',0,'initialize',b'K'*32)
+        self.db.commit()
+        self.driver.supports_personal_password=lambda spec: True
+
+    def test_personal_signed_lookup_binding_required_to_mark_applied(self):
+        from app.editor_password_store import application_state
+        self.prepare_personal()
+        receipt = {}
+        original = self.driver.provision
+        def provision(spec):
+            self.assertTrue(spec.credential.phc.startswith('$argon2id$'))
+            self.assertNotIn(spec.credential.phc,repr(spec))
+            result=original(spec)
+            receipt[spec.credential.request_id]=result
+            return result
+        def lookup(spec):
+            self.assertIsNone(spec.credential.phc)
+            return receipt[spec.credential.request_id]
+        self.driver.provision=provision
+        self.driver.lookup=lookup
+        with patch.dict('os.environ',{'EDITOR_PASSWORD_KEY_FILE':'fixture'}), patch(
+                'app.editor_password_store.load_key',return_value=b'K'*32):
+            row=self.admit()
+            self.assertEqual(row.failure_code,'PROVISIONING_PASSWORD_QUEUED')
+            self.assertTrue(process_one(self.provisioner,self.db))
+            self.assertEqual(application_state(self.db,self.member.id,row.workspace_id,row.source_generation),'applied')
+
+    def test_key_loss_after_admission_does_not_dispatch_legacy_provision(self):
+        self.prepare_personal()
+        with patch.dict('os.environ',{'EDITOR_PASSWORD_KEY_FILE':'fixture'}):
+            row=self.admit()
+        with patch.dict('os.environ',{'EDITOR_PASSWORD_KEY_FILE':''}):
+            self.assertFalse(process_one(self.provisioner,self.db))
+        self.db.refresh(row)
+        self.assertEqual(row.failure_code,'EDITOR_PASSWORD_UNAVAILABLE')
+        self.assertEqual(self.driver.provisioned,[])
+
+    def test_legacy_runtime_cannot_consume_pool_or_reserve_capacity(self):
+        self.prepare_personal()
+        self.driver.supports_personal_password=lambda spec:False
+        with patch.dict('os.environ',{'EDITOR_PASSWORD_KEY_FILE':'fixture'}):
+            r=self.request('POST','/environment',{'request_id':str(uuid4())})
+        self.assertEqual(r.json()['provisioning_reason'],'EDITOR_PASSWORD_ROUTE_UNVERIFIED')
+        self.assertEqual(self.db.query(models.WorkWorkspaceProvisioning).count(),0)
+        self.assertEqual(self.db.query(models.EditorPasswordSlot).filter_by(state='ASSIGNED').count(),0)
+
+    def test_personal_reply_loss_reconciles_same_slot_without_resending_hash(self):
+        import os
+        from app.editor_password_store import configure
+        key = os.urandom(32)
+        configure(self.db, self.member.id, 'synthetic editor password', 0, 'initialize', key)
+        self.db.commit()
+        self.driver.supports_personal_password = lambda _: True
+        receipt = []
+        provision = self.driver.provision
+        def lose_reply(spec):
+            self.assertTrue(spec.credential.phc.startswith('$argon2id$'))
+            receipt.append(provision(spec))
+            raise ProvisionerTimeout('Synthetic reply loss')
+        def lookup(spec):
+            self.assertIsNone(spec.credential.phc)
+            self.assertEqual(spec.credential.version, 1)
+            return receipt[0]
+        self.driver.provision = lose_reply
+        self.driver.lookup = lookup
+        with patch.dict(os.environ, {'EDITOR_PASSWORD_KEY_FILE': '/fixture/key'}), \
+                patch('app.editor_password_store.load_key', return_value=key):
+            row = self.admit()
+            self.assertFalse(process_one(self.provisioner, self.db))
+            self.db.refresh(row)
+            self.assertEqual(row.failure_code, UNKNOWN)
+            self.assertTrue(process_one(self.provisioner, self.db))
+            self.db.refresh(row)
+            self.assertEqual(row.state, 'READY')
+        self.assertEqual(len(receipt), 1)
+        slot = self.db.query(models.EditorPasswordSlot).filter_by(workspace_id=row.workspace_id).one()
+        self.assertEqual(slot.state, 'APPLIED')
+
     def test_runner_checks_shared_authorization_before_and_after_rpc(self):
         # 実際の認可関数をwrapするだけで、本人・担当・対象の検査を迂回しない。
         from app.submissions import lock_target_readonly

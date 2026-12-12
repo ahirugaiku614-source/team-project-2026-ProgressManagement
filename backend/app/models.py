@@ -1,5 +1,6 @@
 
 from sqlalchemy import (
+    LargeBinary,
     Column,
     Integer,
     String,
@@ -52,6 +53,43 @@ class User(Base):
 
 
 # チームテーブル
+class EditorPasswordAccount(Base):
+    __tablename__ = "editor_password_accounts"
+    __table_args__ = (CheckConstraint("version > 0"), {"info": {"requires_explicit_migration": True}})
+
+    user_id = Column(Integer, ForeignKey("users.id", ondelete="RESTRICT"), primary_key=True)
+    version = Column(Integer, nullable=False)
+    # 補充時の本人入力照合専用。Editorには配布しない。
+    verifier = Column(LargeBinary, nullable=False)
+
+
+class EditorPasswordSlot(Base):
+    __tablename__ = "editor_password_slots"
+    __table_args__ = (
+        UniqueConstraint("workspace_id", "generation"), UniqueConstraint("user_id", "request_id"),
+        CheckConstraint("version > 0"),
+        CheckConstraint(
+            "(state = 'AVAILABLE' AND ciphertext IS NOT NULL AND workspace_id IS NULL "
+            "AND generation IS NULL AND request_id IS NULL) OR "
+            "(state IN ('ASSIGNED', 'APPLIED', 'PENDING_RESET') AND workspace_id IS NOT NULL "
+            "AND generation IS NOT NULL AND generation > 0 AND request_id IS NOT NULL "
+            "AND ((state IN ('ASSIGNED', 'APPLIED') AND ciphertext IS NOT NULL) OR "
+            "(state = 'PENDING_RESET' AND ciphertext IS NULL)))"
+        ),
+        Index("ix_editor_password_pool", "user_id", "version", "state"),
+        {"info": {"requires_explicit_migration": True}},
+    )
+
+    id = Column(String(36), primary_key=True)
+    user_id = Column(Integer, ForeignKey("editor_password_accounts.user_id", ondelete="RESTRICT"), nullable=False)
+    version = Column(Integer, nullable=False)
+    state = Column(String(16), nullable=False)
+    ciphertext = Column(LargeBinary)
+    workspace_id = Column(String(36))
+    generation = Column(Integer)
+    request_id = Column(String(36))
+
+
 class Team(Base):
     __tablename__ = "teams"
     __table_args__ = (UniqueConstraint("created_by", "request_key", name="uq_team_registration_key"),)

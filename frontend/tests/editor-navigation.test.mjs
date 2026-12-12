@@ -96,6 +96,7 @@ test('Homeの連打で準備が重複せず、認可後に開いたタブへ遷�
     editorBusy: { value: false }, editorModel: null, editorWindow: null, editorUser: null,
     taskLoading: { value: false }, editorTarget: { value: homeTask }, editorNotice: { value: '' },
     auth: { currentUser: {} }, window: { open: () => { tabs++; return tab } },
+    passwordSetup: { value: { ensure: async () => true } },
     createBrowserWorkflow: () => ({ state: {}, dispose() {} }),
     prepareHomeEditor: () => { prepares++; return new Promise(resolve => { complete = resolve }) },
   })

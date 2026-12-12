@@ -1,7 +1,7 @@
 
 <template>
   <div class="auth-container">
-    <h2>{{ isSignUp ? '新規アカウント登録' : 'ログイン' }}</h2>
+    <h2>{{ reauthUser ? 'アカウントの本人確認' : isSignUp ? '新規アカウント登録' : 'ログイン' }}</h2>
 
     <form @submit.prevent="handleSubmit" class="auth-form">
       <div class="form-group">
@@ -10,6 +10,7 @@
           id="auth-email"
           type="email"
           v-model="email"
+          :readonly="Boolean(reauthUser)"
           required
           autocomplete="email"
           placeholder="example@test.com"
@@ -40,12 +41,12 @@
             ? '処理中...'
             : isSignUp
               ? '新規登録'
-              : 'ログイン'
+              : reauthUser ? '本人確認' : 'ログイン'
         }}
       </button>
     </form>
 
-    <div class="toggle-mode">
+    <div v-if="!reauthUser" class="toggle-mode">
       <button
         type="button"
         @click="toggleMode"
@@ -72,12 +73,16 @@ import { auth } from '../firebase'
 
 import {
   createUserWithEmailAndPassword,
-  signInWithEmailAndPassword
+  signInWithEmailAndPassword,
+  EmailAuthProvider,
+  reauthenticateWithCredential
 } from 'firebase/auth'
 
 const router = useRouter()
+const props = defineProps({ reauthUser: { type: Object, default: null } })
+const emit = defineEmits(['reauthenticated'])
 
-const email = ref('')
+const email = ref(props.reauthUser?.email || '')
 const password = ref('')
 const isSignUp = ref(false)
 const isLoading = ref(false)
@@ -100,6 +105,20 @@ const handleSubmit = async () => {
 
   try {
     let res
+
+    if (props.reauthUser) {
+      try {
+        if (auth.currentUser?.uid !== props.reauthUser.uid) throw new Error()
+        const credential = EmailAuthProvider.credential(props.reauthUser.email, password.value)
+        await reauthenticateWithCredential(props.reauthUser, credential)
+        await props.reauthUser.getIdToken(true)
+        if (auth.currentUser?.uid === props.reauthUser.uid) emit('reauthenticated')
+      } finally {
+        password.value = ''
+        isLoading.value = false
+      }
+      return
+    }
 
     if (isSignUp.value) {
       // 新規アカウント登録
