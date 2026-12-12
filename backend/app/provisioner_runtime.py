@@ -176,6 +176,82 @@ class DockerRuntimeExecutor:
         self._await_readiness(req,runtime,editor_image)
         return runtime
 
+    @staticmethod
+    def _private_network_permissions(host):
+        return not host['GroupAdd'] and not host['PortBindings'] and not host['PublishAllPorts']
+
+    def _check_recovery_containers(self, req):
+        ws = req['workspace_id']
+        editor = self.build_docker_run_args(req, skip_prepare=True)
+        collector = self._collector_run_args(req)
+        names = [self._container_name(ws), self._collector_container_name(ws)]
+        rows = json.loads(self._run_docker(['inspect', *names]).stdout)
+        images = json.loads(self._run_docker(['image', 'inspect', self.editor_image, self.collector_image]).stdout)
+        if len(rows) != 2 or len(images) != 2:
+            raise ProviderUnavailable('Missing recovery containers or images')
+        for row, image, name, args, ref in zip(rows, images, names, [editor, collector],
+                                               [self.editor_image, self.collector_image]):
+            config, host = row['Config'], row['HostConfig']
+            image_config = image['Config']
+            def option(key):
+                return args[args.index(key) + 1]
+            mounts = {}
+            for index, arg in enumerate(args):
+                if arg == '-v':
+                    source, dest, mode = args[index + 1].split(':')
+                    mounts[dest] = (source, mode.split(',')[0] == 'rw')
+            actual = {m['Destination']: (m['Source'], m['RW']) for m in row['Mounts']
+                      if m['Type'] == 'bind' and m['Propagation'] == 'rprivate'}
+            env = dict(v.split('=', 1) for v in image_config.get('Env') or [])
+            env.update(v.split('=', 1) for i, v in enumerate(args) if i and args[i-1] == '-e')
+            network = option('--network')
+            nets = row['NetworkSettings']['Networks']
+            cmd = args[args.index(ref) + 1:]
+            entry = [option('--entrypoint')] if '--entrypoint' in args else image_config.get('Entrypoint')
+            if not (row['Name'] == '/' + name and row['State']['Running'] is True
+                    and row['Image'] == image['Id'] and config['Image'] == ref
+                    and config['User'] == option('--user') and config['Labels'].get('team.provisioning.binding') == self._binding(req)
+                    and config['Entrypoint'] == entry and config['Cmd'] == cmd
+                    and sorted(config['Env']) == sorted(k+'='+v for k,v in env.items())
+                    and host['ReadonlyRootfs'] and not host['Privileged'] and not host['CapAdd']
+                    and self._private_network_permissions(host)
+                    and host['CapDrop'] == ['ALL'] and not host['Devices'] and not host.get('DeviceRequests')
+                    and host['SecurityOpt'] == ['no-new-privileges:true'] and not host['PidMode']
+                    and not host['UsernsMode'] and host['IpcMode'] == 'private'
+                    and host['NetworkMode'] == network and set(nets) == {network}
+                    and ('--network-alias' not in args or option('--network-alias') in nets[network]['Aliases'])
+                    and host['Tmpfs'] == dict([option('--tmpfs').split(':', 1)])
+                    and actual == mounts and len(row['Mounts']) == len(mounts)
+                    and host['PidsLimit'] == int(option('--pids-limit'))
+                    and host['Memory'] == int(option('--memory')[:-1]) * 1024**2):
+                raise ProviderUnavailable('Recovery container mismatch')
+
+    @bounded_runtime(PROVISIONING_BUDGET_SECONDS, rpc_seconds=PROVISIONING_RPC_SECONDS)
+    def recover(self, req):
+        self.require_readiness_configuration()
+        ws = str(UUID(req['workspace_id']))
+        runtime = ProvisionedRuntime(
+            f'ws://{self._alias_name(ws)}:8080',
+            str(PurePosixPath(self.backend_collector_sockets_root) / ws / 'socket' / 'collect.sock'),
+            self._container_name(ws))
+        self._check_recovery_containers(req)
+        proof = self.routes_file.parent / 'provisioning-receipts' / (ws + '.json')
+        if os.path.lexists(proof):
+            if self.lookup(req) != runtime:
+                raise ProviderUnavailable('Existing receipt mismatch')
+            return
+        routes = json.loads(self.routes_file.read_text())
+        if routes.get(ws) != runtime.editor_upstream:
+            raise ProviderUnavailable('Registered recovery route mismatch')
+        self._await_readiness(req, runtime)
+        self._confirm_gateway(routes)
+        self._check_recovery_containers(req)
+        self._await_readiness(req, runtime)
+        if json.loads(self.routes_file.read_text()) != routes:
+            raise ProviderUnavailable('Recovery routes changed')
+        self._remaining()
+        self._publish_receipt(req, runtime)
+
     def _receipt_body(self,req,runtime,editor_image=None):
         return {'version':1,'binding':self._binding(req),'editor_image':editor_image or self.editor_image,
                 'collector_image':self.collector_image,'runtime':asdict(runtime)}
@@ -293,7 +369,7 @@ from app.provisioning_jobs import _authorized
 from app import models
 from sqlalchemy import text
 request=json.load(sys.stdin);uid=request.pop('owner_uid');client=request.pop('client_uid')
-endpoint=request.pop('endpoint');basis_id=request.pop('basis_id')
+endpoint=request.pop('endpoint');basis_id=request.pop('basis_id');request_id=request.pop('recovery_request', None)
 if (os.geteuid(),os.getegid())!=(client,client):raise RuntimeError('Non-root client identity mismatch')
 settings=json.loads(private_bytes(sys.argv[1],65536));templates=settings['collector_templates']
 tpl=templates.get(str(request['target']['student_id'])) or templates.get('default')
@@ -302,6 +378,9 @@ with SessionLocal() as db:
  db.execute(text('SET LOCAL statement_timeout=1000'));db.execute(text('SET LOCAL lock_timeout=500'))
  row=db.get(models.WorkWorkspaceProvisioning,request['workspace_id'])
  if row is None or row.state not in ('READY','PROVISIONING') or row.basis_id!=basis_id:raise RuntimeError('No current provisioning binding')
+ if request_id is not None:
+  from app.provisioning_jobs import require_original_request
+  require_original_request(db,row,request_id)
  basis=_authorized(db,row)
  expected={'team_id':basis.team_id,'project_id':basis.project_id,'task_id':basis.task_id,'student_id':basis.member_id,'folder_path':basis.folder_path}
  if expected!=request['target'] or basis.source_generation!=request['generation']:raise RuntimeError('Current target mismatch')
@@ -320,6 +399,8 @@ print('READY',end='')
         request={'workspace_id':ws,'target':config['target'],'generation':int(req['source_generation']),
                  'owner_uid':uid,'client_uid':self.collector_client_uid,'basis_id':req['basis_id'],
                  'endpoint':str(PurePosixPath(self.backend_collector_sockets_root)/ws/'socket'/'collect.sock')}
+        if req.get('operation') == 'RECOVER':
+            request['recovery_request'] = req['request_id']
         args=['docker','exec','-i',self.readiness_client_container,'python','-B','-c',script,self.readiness_client_settings]
         result=self._run_command(args,input=json.dumps(request),capture_output=True,text=True,timeout=3)
         return result.returncode==0 and result.stdout=='READY'
@@ -355,6 +436,9 @@ print('READY',end='')
             os.fsync(stream.fileno())
         os.replace(tmp_routes, self.routes_file)
 
+        self._apply_gateway_routes(routes)
+
+    def _apply_gateway_routes(self, routes, *, activation=None):
         # nginx.conf再生成（動的ルート群）
         tpl = self.nginx_template.read_text(encoding='utf-8')
         from render_gateway import render_dynamic
@@ -367,18 +451,42 @@ print('READY',end='')
             conf = conf.replace('/index.html', self.index_html).replace(
                 'root /srv/web;', f'root /srv/web;\n    index {self.index_html.lstrip("/")};'
             )
+        if activation:
+            # Only a worker using this generation can return this nonce over the private probe.
+            marker = '  upstream backend_upstream {'
+            if conf.count(marker) != 1:
+                raise ProviderUnavailable('Gateway probe marker unavailable')
+            probe = ('  server { listen unix:/tmp/provision-reload.sock; '
+                     f'location = /generation {{ return 200 "{activation}"; }} }}\n')
+            conf = conf.replace(marker, probe + marker)
         tmp_conf = self.nginx_conf_out.with_suffix('.tmp')
         fd = os.open(tmp_conf, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o644)
         with os.fdopen(fd, 'w', encoding='utf-8', newline='\n') as stream:
             stream.write(conf)
             stream.flush()
             os.fsync(stream.fileno())
+        if activation:
+            self._run_docker(['exec', self.gateway_container, 'nginx', '-t', '-c', str(tmp_conf)])
         os.replace(tmp_conf, self.nginx_conf_out)
 
         if self.gateway_container:
             # gateway起動時と同じ管理設定を検査し、既定設定への取り違えを防ぐ。
             self._run_docker(['exec', self.gateway_container, 'nginx', '-t', '-c', str(self.nginx_conf_out)])
             self._run_docker(['kill', '-s', 'HUP', self.gateway_container])
+
+    def _confirm_gateway(self, routes):
+        if not self.gateway_container:
+            raise ProviderUnavailable('Managed gateway required')
+        activation = secrets.token_hex(24)
+        self._apply_gateway_routes(routes, activation=activation)
+        while True:
+            self._remaining()
+            reply = self._run_docker(['exec', self.gateway_container, 'curl', '--silent',
+                '--fail', '--max-time', '1', '--noproxy', '*', '--unix-socket',
+                '/tmp/provision-reload.sock', 'http://localhost/generation'], check=False)
+            if reply.returncode == 0 and reply.stdout == activation:
+                return
+            time.sleep(self._remaining(.1))
 
     def _editor_config_body(self):
         if self.editor_auth_mode == 'none':
@@ -560,6 +668,13 @@ print('READY',end='')
             )
             if res.returncode != 0:
                 raise ProviderUnavailable('Collector initialization failed')
+        self._run_docker(self._collector_run_args(req))
+        return validate_internal_socket_path(
+            str(PurePosixPath(self.backend_collector_sockets_root) / ws / 'socket' / 'collect.sock')
+        )
+
+    def _collector_run_args(self, req):
+        ws, uid, col_name, member_keys_host, host_ws_dir, host_col_base, _ = self._collector_spec(req)
         args=[
             'run', '-d', '--name', col_name,
             '--label', 'team.provisioning.binding='+self._binding(req),
@@ -579,10 +694,7 @@ print('READY',end='')
         args.extend([self.collector_image, 'python', '-B', '-m', 'app.snapshot_runtime',
             '--approved-synthetic', '--settings', '/run/collector-config/settings.json',
         ])
-        self._run_docker(args)
-        return validate_internal_socket_path(
-            str(PurePosixPath(self.backend_collector_sockets_root) / ws / 'socket' / 'collect.sock')
-        )
+        return args
 
     def build_docker_run_args(self, req, *, skip_prepare=False):
         ws = str(UUID(req['workspace_id']))
@@ -595,8 +707,8 @@ print('READY',end='')
         host_rt_dir = self.host_runtime_root / ws
         ed_data = rt_dir / 'editor-data'
         ed_cfg = rt_dir / 'editor-config'
-        cfg_body = self._editor_config_body()
         if not skip_prepare:
+            cfg_body = self._editor_config_body()
             if self.rootless_helper_image and self.runner is subprocess.run:
                 self._prepare_rootless_editor_dir(ws, uid, cfg_body, host_ws_root)
             else:

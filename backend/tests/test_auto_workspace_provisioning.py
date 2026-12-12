@@ -245,6 +245,13 @@ class AutoWorkspaceProvisioningTests(unittest.TestCase):
             from render_gateway import render_dynamic
             tpl = (labs_dir / 'nginx.conf.template').read_text(encoding='utf-8')
             conf = render_dynamic(tpl, [(ws_a, 'editor-a:8080'), (ws_b, 'editor-b:8080')])
+            for workspace, host in ((ws_a, 'editor-a'), (ws_b, 'editor-b')):
+                pool = 'editor_' + workspace.replace('-', '')
+                self.assertIn(f'upstream {pool} {{\n    zone {pool} 64k;\n'
+                              f'    resolver 127.0.0.11 valid=5s ipv6=off;\n'
+                              f'    server {host}:8080 resolve;', conf)
+                self.assertIn(f'proxy_pass http://{pool}/;', conf)
+                self.assertNotIn(f'proxy_pass http://{host}:8080', conf)
             self.assertIn(f'location /code-server/{ws_a}/', conf)
             self.assertIn(f'location /code-server/{ws_b}/', conf)
             self.assertIn('proxy_set_header X-Editor-Auth-Request "1";', conf)

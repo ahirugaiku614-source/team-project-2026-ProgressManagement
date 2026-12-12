@@ -35,6 +35,36 @@ class DurableJobsTests(unittest.TestCase):
         basis=self.db.get(models.WorkBasis,r.json()['basis_id'])
         return self.db.get(models.WorkWorkspaceProvisioning,basis.workspace_id)
 
+    def test_explicit_unknown_recovery_requires_original_request_and_execution_lock(self):
+        from app.provisioning_jobs import AuthorizationDenied, execution_lock
+        from app.provisioner_rpc import ProvisionedRuntime
+        from unittest.mock import Mock
+        row = self.admit()
+        row.failure_code = UNKNOWN
+        self.db.commit()
+        op = self.db.query(models.WorkEnvironmentOperation).filter_by(result_basis_id=row.basis_id).one()
+        target = (row.workspace_id, op.request_id)
+        runtime = ProvisionedRuntime('ws://editor:8080', '/run/collector/test.sock', 'editor')
+        self.driver.recover = Mock()
+        self.driver.lookup = Mock(return_value=runtime)
+        with self.assertRaises(AuthorizationDenied):
+            process_one(self.provisioner, self.db, recovery=(row.workspace_id, str(uuid4())))
+        with execution_lock(self.db):
+            self.assertFalse(process_one(self.provisioner, self.db, recovery=target))
+        self.driver.recover.assert_not_called()
+        self.driver.recover.side_effect = RuntimeError('gateway activation unconfirmed')
+        self.assertFalse(process_one(self.provisioner, self.db, recovery=target))
+        self.db.refresh(row)
+        self.assertEqual(row.failure_code, UNKNOWN)
+        self.driver.lookup.assert_not_called()
+        self.driver.recover.side_effect = None
+        self.assertTrue(process_one(self.provisioner, self.db, recovery=target))
+        self.assertFalse(process_one(self.provisioner, self.db, recovery=target))
+        self.driver.lookup.assert_called_once()
+        self.db.refresh(row)
+        self.assertEqual(row.state, 'READY')
+        self.assertEqual(self.driver.provisioned, [])
+
     def test_admission_is_durable_and_does_not_call_driver(self):
         row=self.admit();self.assertEqual(row.failure_code,QUEUED)
         self.assertEqual(self.driver.provisioned,[])
