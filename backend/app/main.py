@@ -33,3 +33,5 @@ from app.editor_api import create_editor_router
 app.include_router(create_editor_router(get_project_team_member,get_accessible_project))
 from app.execution_api import create_execution_router
 app.include_router(create_execution_router(get_project_team_member,get_accessible_project))
+from app.editor_password_api import router as editor_password_router
+app.include_router(editor_password_router)

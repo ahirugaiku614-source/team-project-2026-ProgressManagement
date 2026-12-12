@@ -2,13 +2,16 @@
 from contextlib import contextmanager
 import threading
 import logging
+import os
 from sqlalchemy import text
 from app import models
 from app.submissions import lock_target_readonly
 from app.provisioner_rpc import ProvisionedRuntime,validate_internal_upstream,validate_internal_socket_path,validate_container_name
 from app.submission_scope import TargetForbidden,TargetInvalid,TargetConflict
+from app.task_review import TaskReviewError
 
 QUEUED='PROVISIONING_QUEUED'
+PASSWORD_QUEUED='PROVISIONING_PASSWORD_QUEUED'
 IN_FLIGHT='PROVISIONING_IN_FLIGHT'
 UNKNOWN='PROVISIONING_RESULT_UNKNOWN'
 _local_lock=threading.Lock()
@@ -94,35 +97,57 @@ def process_one(provisioner,db,*,stop_requested=lambda:False, recovery=None):
             if row is not None:
                 require_original_request(db, row, request_id)
         else:
-            row=rows.filter_by(failure_code=QUEUED).order_by(models.WorkWorkspaceProvisioning.created_at).first()
+            row=rows.filter(models.WorkWorkspaceProvisioning.failure_code.in_((QUEUED,PASSWORD_QUEUED))).order_by(models.WorkWorkspaceProvisioning.created_at).first()
             if row is None:
                 row=rows.filter(models.WorkWorkspaceProvisioning.failure_code.in_((IN_FLIGHT,UNKNOWN))).order_by(models.WorkWorkspaceProvisioning.updated_at).first()
         if row is None:return False
         workspace=row.workspace_id;phase=row.failure_code
+        queued = phase in (QUEUED, PASSWORD_QUEUED)
         identity={k:getattr(row,k) for k in ('workspace_id','basis_id','member_id','team_id','project_id','task_id','source_generation')}
         try:
             basis=_authorized(db,row);spec=provisioner._build_spec(basis)
+            from app.workspace_provisioner import enrolled
+            if phase == QUEUED and enrolled(db,row.member_id):
+                raise TaskReviewError('EDITOR_PASSWORD_ROUTE_UNVERIFIED')
+            if phase == PASSWORD_QUEUED and not os.environ.get('EDITOR_PASSWORD_KEY_FILE'):
+                raise TaskReviewError('EDITOR_PASSWORD_UNAVAILABLE')
+            if phase == PASSWORD_QUEUED or (not queued and (os.environ.get('EDITOR_PASSWORD_KEY_FILE') or enrolled(db,row.member_id))):
+                spec=provisioner.password_spec(db,spec,allocate_new=phase==PASSWORD_QUEUED)
+        except TaskReviewError as exc:
+            db.rollback()
+            if queued:
+                rows.filter_by(**identity,failure_code=phase).update(
+                    {'state':'FAILED','failure_code':exc.code},synchronize_session=False)
+                db.commit()
+            return False
         except (AuthorizationDenied,TargetForbidden,TargetInvalid,TargetConflict):
             db.rollback()
-            if phase==QUEUED:
-                db.query(models.WorkWorkspaceProvisioning).filter_by(**identity,state='PROVISIONING',failure_code=QUEUED).update({'state':'FAILED','failure_code':'PROVISIONING_AUTHORIZATION_REVOKED'},synchronize_session=False)
+            if queued:
+                db.query(models.WorkWorkspaceProvisioning).filter_by(**identity,state='PROVISIONING',failure_code=phase).update({'state':'FAILED','failure_code':'PROVISIONING_AUTHORIZATION_REVOKED'},synchronize_session=False)
                 db.commit()
             else:
                 db.query(models.WorkWorkspaceProvisioning).filter_by(**identity,state='PROVISIONING',failure_code=phase).update(
                     {'failure_code':UNKNOWN,'updated_at':provisioner.clock()},synchronize_session=False)
                 db.commit()
             return False
-        if phase==QUEUED:
+        if queued:
             if stop_requested():db.rollback();return False
-            changed=db.query(models.WorkWorkspaceProvisioning).filter_by(**identity,state='PROVISIONING',failure_code=QUEUED).update({'failure_code':IN_FLIGHT,'updated_at':provisioner.clock()},synchronize_session=False)
+            changed=db.query(models.WorkWorkspaceProvisioning).filter_by(**identity,state='PROVISIONING',failure_code=phase).update({'failure_code':IN_FLIGHT,'updated_at':provisioner.clock()},synchronize_session=False)
+            if changed!=1:
+                db.rollback()
+                return False
             db.commit()  # 応答喪失時も、次回はIN_FLIGHTの読取り照合だけになる。
-            if changed!=1:return False
         else:
             db.commit()
         try:
             if stop_requested():return False
-            if phase==QUEUED:
+            if queued:
                 runtime=provisioner.driver.provision(spec)
+                if spec.credential is not None:
+                    from dataclasses import replace
+                    spec = replace(spec,credential=replace(spec.credential,phc=None))
+                    if provisioner.driver.lookup(spec) != runtime:
+                        raise ValueError('Personal credential activation was not confirmed')
             else:
                 if recovery is not None:
                     provisioner.driver.recover(spec, request_id)
@@ -140,16 +165,23 @@ def process_one(provisioner,db,*,stop_requested=lambda:False, recovery=None):
             binding={k:getattr(spec,k) for k in ('workspace_id','basis_id','member_id','team_id','project_id','task_id','source_generation')}
             if any(getattr(row,k)!=v for k,v in binding.items()):raise AuthorizationDenied()
             # 終了/別処理の確定結果を、古いORM状態で上書きしない。
-            changed=db.query(models.WorkWorkspaceProvisioning).filter_by(**binding,state='PROVISIONING',failure_code=IN_FLIGHT if phase==QUEUED else phase).update({
+            if spec.credential is not None:
+                from app.editor_password_store import mark_applied
+                mark_applied(db, row.member_id,workspace,row.source_generation,
+                             spec.credential.request_id,spec.credential.version)
+            changed=db.query(models.WorkWorkspaceProvisioning).filter_by(**binding,state='PROVISIONING',failure_code=IN_FLIGHT if queued else phase).update({
                 'state':'READY','failure_code':None,'editor_route_path':spec.editor_route_path,
                 'editor_upstream':runtime.editor_upstream,'collector_endpoint':runtime.collector_endpoint,
                 'container_name':runtime.container_name,'ready_at':provisioner.clock(),'updated_at':provisioner.clock()},synchronize_session=False)
+            if changed!=1:
+                db.rollback()
+                return False
             db.commit()
             if changed==1:provisioner._sync_routes(db,workspace,runtime.editor_upstream)
             return changed==1
         except Exception:
             db.rollback()
-            db.query(models.WorkWorkspaceProvisioning).filter_by(**identity,state='PROVISIONING',failure_code=IN_FLIGHT if phase==QUEUED else phase).update({'failure_code':UNKNOWN,'updated_at':provisioner.clock()},synchronize_session=False)
+            db.query(models.WorkWorkspaceProvisioning).filter_by(**identity,state='PROVISIONING',failure_code=IN_FLIGHT if queued else phase).update({'failure_code':UNKNOWN,'updated_at':provisioner.clock()},synchronize_session=False)
             db.commit()
             return False
 

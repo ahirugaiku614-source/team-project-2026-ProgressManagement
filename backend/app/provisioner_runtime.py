@@ -14,6 +14,7 @@ from pathlib import Path, PurePosixPath
 import secrets
 import signal
 import subprocess
+import re
 import sys
 import time
 from uuid import UUID
@@ -31,6 +32,7 @@ from app.submission_ledger import private_storage,private_parent
 from app.submission_provider import ProviderUnavailable
 from app.submission_rpc import RPCKeys, reject
 from app.workspace_bootstrap import private_bytes
+from app.editor_password_network import PasswordNetwork, network_name, STAGE
 
 PROVISIONING_BUDGET_SECONDS=50
 PROVISIONING_SERVER_SECONDS=55
@@ -138,6 +140,17 @@ class DockerRuntimeExecutor:
             raise ProviderUnavailable('Invalid non-root member UID')
         return uid
 
+    def supports_personal_password(self):
+        if (self.editor_auth_mode != 'password' or not self.rootless_helper_image or not self.host_tools_root
+                or not self.collector_image or not self.gateway_container
+                or not re.fullmatch(r'sha256:[a-f0-9]{64}',self.editor_image)):
+            return False
+        try:
+            PasswordNetwork(self).pins()
+        except ProviderUnavailable:
+            return False
+        return True
+
     @staticmethod
     def _binding(req):
         # 名前の短縮UUIDだけでは一致証拠にならない。全対象と世代をlabelへ束縛する。
@@ -164,7 +177,7 @@ class DockerRuntimeExecutor:
                     or row['Config'].get('User')!=f'{uid}:{uid}'
                     or row['Config'].get('Labels',{}).get('team.provisioning.binding')!=self._binding(req)
                     or row.get('HostConfig',{}).get('ReadonlyRootfs') is not True):return None
-        upstream=f'ws://{self._alias_name(ws)}:8080'
+        upstream=f'ws://{self._request_alias(req)}:8080'
         if not self.routes_file.exists() or json.loads(self.routes_file.read_text()).get(ws)!=upstream:return None
         endpoint=str(PurePosixPath(self.backend_collector_sockets_root)/ws/'socket'/'collect.sock')
         runtime=ProvisionedRuntime(validate_internal_upstream(upstream),validate_internal_socket_path(endpoint),names[0])
@@ -173,6 +186,8 @@ class DockerRuntimeExecutor:
         # routeファイルだけではreload完了の証拠にならない。全処理後の完了記録も照合する。
         data=private_bytes(str(proof),4096) if sys.platform=='linux' else proof.read_bytes()
         if json.loads(data)!=self._receipt_body(req,runtime,editor_image):return None
+        if 'editor_password' in req:
+            PasswordNetwork(self).topology(req)
         self._await_readiness(req,runtime,editor_image)
         return runtime
 
@@ -231,7 +246,7 @@ class DockerRuntimeExecutor:
         self.require_readiness_configuration()
         ws = str(UUID(req['workspace_id']))
         runtime = ProvisionedRuntime(
-            f'ws://{self._alias_name(ws)}:8080',
+            f'ws://{self._request_alias(req)}:8080',
             str(PurePosixPath(self.backend_collector_sockets_root) / ws / 'socket' / 'collect.sock'),
             self._container_name(ws))
         self._check_recovery_containers(req)
@@ -240,6 +255,9 @@ class DockerRuntimeExecutor:
             if self.lookup(req) != runtime:
                 raise ProviderUnavailable('Existing receipt mismatch')
             return
+        if 'editor_password' in req:
+            # 旧版と異なり、routeや起動済みコンテナだけでは専用ハッシュの反映を証明できない。
+            raise ProviderUnavailable('Missing personal credential activation evidence')
         routes = json.loads(self.routes_file.read_text())
         if routes.get(ws) != runtime.editor_upstream:
             raise ProviderUnavailable('Registered recovery route mismatch')
@@ -253,8 +271,11 @@ class DockerRuntimeExecutor:
         self._publish_receipt(req, runtime)
 
     def _receipt_body(self,req,runtime,editor_image=None):
-        return {'version':1,'binding':self._binding(req),'editor_image':editor_image or self.editor_image,
-                'collector_image':self.collector_image,'runtime':asdict(runtime)}
+        receipt = {'version':1,'binding':self._binding(req),'editor_image':editor_image or self.editor_image,
+                   'collector_image':self.collector_image,'runtime':asdict(runtime)}
+        if 'editor_password' in req:
+            receipt['editor_password'] = {k:req['editor_password'][k] for k in ('version','request_id')}
+        return receipt
 
     def _publish_receipt(self,req,runtime):
         """fsync済みの完了記録だけを排他的に公開し、既存証拠は上書きしない。"""
@@ -297,6 +318,11 @@ class DockerRuntimeExecutor:
     def _alias_name(self, workspace_id):
         ws = str(UUID(workspace_id))
         return f'auto-ed-{ws[:8]}'
+
+    def _request_alias(self, req):
+        if 'editor_password' in req:
+            return 'pw-ed-' + UUID(req['workspace_id']).hex
+        return self._alias_name(req['workspace_id'])
 
     def _run_docker(self, args, *, check=True):
         res = self._run_command(['docker', *args], capture_output=True, text=True, timeout=45)
@@ -493,6 +519,30 @@ print('READY',end='')
             return 'bind-addr: 0.0.0.0:8080\nauth: none\ncert: false\ndisable-telemetry: true\ndisable-update-check: true\n'
         pw = secrets.token_urlsafe(32)
         return f'bind-addr: 0.0.0.0:8080\nauth: password\npassword: {pw}\ncert: false\ndisable-telemetry: true\ndisable-update-check: true\n'
+
+    def _activate_new_password(self, req):
+        from app.provisioner_rpc import validate_personal
+        credential = req['editor_password']
+        validate_personal(credential, provision=True)
+        cfg = ('bind-addr: 0.0.0.0:8080\nauth: password\nhashed-password: '
+               + credential['phc'] + '\ncert: false\ndisable-telemetry: true\ndisable-update-check: true\n')
+        ws = str(UUID(req['workspace_id']))
+        uid = self._member_uid(req['member_id'])
+        script = """import os,sys
+os.umask(0o077)
+os.chdir('/target')
+with open('personal-config.tmp','xb') as f:
+ f.write(sys.stdin.buffer.read(1024)); f.flush(); os.fsync(f.fileno())
+os.replace('personal-config.tmp','config.yaml')
+with open('personal-ready','xb') as f: os.fsync(f.fileno())
+fd=os.open('.',os.O_RDONLY|os.O_DIRECTORY);os.fsync(fd);os.close(fd)"""
+        result=self._run_command(['docker','run','--rm','-i','--network','none','--read-only',
+            '--pull','never','--cap-drop','ALL','--security-opt','no-new-privileges:true','--user',f'{uid}:{uid}',
+            '-v',f'{self.host_runtime_root/ws/"editor-config"}:/target:rw','--entrypoint','python',
+            PasswordNetwork(self).pins()['probe_image'],'-IB','-c',script],
+            input=cfg, capture_output=True,text=True,timeout=8)
+        if result.returncode:
+            raise ProviderUnavailable('Credential activation failed')
 
     def _prepare_rootless_editor_dir(self, ws, uid, cfg_body, host_ws_root):
         self.runtime_root.mkdir(parents=True, exist_ok=True)
@@ -700,7 +750,7 @@ print('READY',end='')
         ws = str(UUID(req['workspace_id']))
         uid = self._member_uid(req['member_id'])
         container = self._container_name(ws)
-        alias = self._alias_name(ws)
+        alias = self._request_alias(req)
         ws_root, host_ws_root = self._member_workspaces_roots(req['member_id'])
         host_ws_dir = host_ws_root / ('w-' + ws)
         rt_dir = self.runtime_root / ws
@@ -732,7 +782,7 @@ print('READY',end='')
             '--name', container,
             '--label', 'team.provisioning.binding='+self._binding(req),
             '--user', f'{uid}:{uid}',
-            '--network', self.network,
+            '--network', network_name(self.prefix, ws) if 'editor_password' in req else self.network,
             '--network-alias', alias,
             '--read-only',
             '--cap-drop', 'ALL',
@@ -751,7 +801,12 @@ print('READY',end='')
         ]
         if self.host_tools_root is not None:
             args.extend(['-v', f'{self.host_tools_root}:/run/managed:ro', '--entrypoint', '/bin/sh',
-                         self.editor_image, '/run/managed/launch_code_server.sh'])
+                         self.editor_image])
+            if 'editor_password' in req:
+                args.extend(['-ec', '"/usr/lib/code-server/lib/node" -e "$1" "$2"; shift 2; exec /bin/sh /run/managed/launch_code_server.sh "$@"',
+                             'editor-password-stage', STAGE, ws])
+            else:
+                args.append('/run/managed/launch_code_server.sh')
         else:
             args.append(self.editor_image)
         args.extend([
@@ -761,6 +816,8 @@ print('READY',end='')
             '--extensions-dir', '/opt/team-extensions',
             '/workspace',
         ])
+        if 'editor_password' in req:
+            args.insert(args.index('/workspace'), '--disable-proxy')
         return args
 
     @bounded_runtime(PROVISIONING_BUDGET_SECONDS,rpc_seconds=PROVISIONING_RPC_SECONDS)
@@ -768,10 +825,17 @@ print('READY',end='')
         self.require_readiness_configuration()
         ws = str(UUID(req['workspace_id']))
         container = self._container_name(ws)
-        alias = self._alias_name(ws)
+        alias = self._request_alias(req)
         ws_upstream = validate_internal_upstream(f'ws://{alias}:8080', allowed_schemes=('ws',))
         has_collector = bool(self.collector_image and self.collector_root is not None)
-        if has_collector and self.rootless_helper_image and self.runner is subprocess.run:
+        personal = 'editor_password' in req
+        if personal:
+            if (not self.supports_personal_password() or not has_collector
+                    or os.path.lexists(self.runtime_root/ws) or os.path.lexists(self.collector_root/ws)):
+                raise ProviderUnavailable('Isolated fresh workspace required')
+            # 名前競合があればDocker runが拒否する。既存コンテナを再起動・再利用しない。
+            PasswordNetwork(self).create(req)
+        if has_collector and self.rootless_helper_image and (personal or self.runner is subprocess.run):
             col_name = self._collector_container_name(ws)
             if not (self.runtime_root / ws).exists() and not (self.collector_root / ws).exists():
                 editor_exists = False
@@ -789,11 +853,13 @@ print('READY',end='')
                 editor_running = editor_exists and inspect_res.stdout.strip() == 'true'
                 col_running = col_exists and inspect_col.stdout.strip() == 'true'
             both_missing = (not editor_exists) and (not col_exists)
+            if personal and not both_missing:
+                raise ProviderUnavailable('Personal credentials require a new Editor')
             if both_missing:
                 uid = self._member_uid(req['member_id'])
                 _, host_ws_root = self._member_workspaces_roots(req['member_id'])
                 _, _, _, _, _, _, col_settings = self._collector_spec(req)
-                self._prepare_rootless_both_dirs(ws, uid, self._editor_config_body(), host_ws_root, col_settings)
+                self._prepare_rootless_both_dirs(ws, uid, '' if personal else self._editor_config_body(), host_ws_root, col_settings)
 
             def _ensure_editor():
                 if editor_exists:
@@ -835,7 +901,13 @@ print('READY',end='')
             collector_endpoint=collector_ep,
             container_name=container,
         )
+        if personal:
+            self._check_recovery_containers(req)
+            expected = PasswordNetwork(self).measure(req)
+            self._activate_new_password(req)
         self._await_readiness(req,runtime)
+        if personal and PasswordNetwork(self).topology(req) != expected:
+            raise ProviderUnavailable('Editor isolation changed')
         self._remaining()
         self._write_routes_and_reload({ws: ws_upstream})
         self._remaining()

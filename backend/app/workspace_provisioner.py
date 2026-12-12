@@ -4,16 +4,18 @@
 サーバー管理下のDBとランタイムドライバーのみを用いて冪等・安全に配備する。
 """
 from contextlib import contextmanager
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import datetime
 import threading
+import os
 from uuid import UUID
 
-from sqlalchemy import text
+from sqlalchemy import inspect, text
 from sqlalchemy.exc import IntegrityError
 
 from app import models
 from app.provisioner_rpc import (
+    PersonalCredential,
     ProvisionedRuntime,
     validate_container_name,
     validate_internal_socket_path,
@@ -31,6 +33,12 @@ def _canonical_uuid(value):
     if not isinstance(value, str) or str(UUID(value)) != value:
         raise ProviderUnavailable('Invalid workspace identifier')
     return value
+
+
+def enrolled(db, member_id):
+    # 018未適用の旧データベースと、鍵mountを失った既登録利用者を区別する。
+    return (inspect(db.connection()).has_table(models.EditorPasswordAccount.__tablename__)
+            and db.get(models.EditorPasswordAccount,member_id,populate_existing=True) is not None)
 
 
 @dataclass(frozen=True)
@@ -74,6 +82,7 @@ class ProvisioningSpec:
     no_new_privileges: bool = True
     collector_network: str = 'none'
     collector_read_only: bool = True
+    credential: PersonalCredential | None = None
 
 
 class DeniedProvisioner:
@@ -178,8 +187,34 @@ class WorkspaceProvisioner:
         db.commit()
         self._sync_routes(db, row.workspace_id, ws_upstream)
 
+    def password_spec(self, db, spec, *, allocate_new):
+        """Only QUEUED requests may consume a hash. LOOKUP carries public binding only."""
+        slot = db.query(models.EditorPasswordSlot).filter_by(user_id=spec.member_id,
+            workspace_id=spec.workspace_id,generation=spec.source_generation).one_or_none()
+        if not allocate_new:
+            if slot is None:
+                return spec
+            account = db.get(models.EditorPasswordAccount,spec.member_id,populate_existing=True)
+            if (slot.state not in ('ASSIGNED','APPLIED') or account is None or account.version != slot.version):
+                raise TaskReviewError('EDITOR_PASSWORD_VERSION_CONFLICT')
+            return replace(spec, credential=PersonalCredential(slot.request_id, slot.version))
+        op = db.query(models.WorkEnvironmentOperation).filter_by(member_id=spec.member_id,
+            team_id=spec.team_id,project_id=spec.project_id,task_id=spec.task_id,
+            result_basis_id=spec.basis_id,state='CONFIRMED').one_or_none()
+        if op is None:
+            raise TaskReviewError('EDITOR_PASSWORD_TARGET_MISMATCH')
+        from app.editor_password_store import allocate,load_key,EditorPasswordError
+        try:
+            version,phc = allocate(db,spec.member_id,spec.workspace_id,spec.source_generation,
+                                   op.request_id,load_key(os.environ['EDITOR_PASSWORD_KEY_FILE']))
+        except EditorPasswordError as exc:
+            raise TaskReviewError(exc.code) from None
+        return replace(spec,credential=PersonalCredential(op.request_id,version,phc))
+
     def _recover_provisioning(self, db, row, basis):
         if basis is None or basis.state != 'ACTIVE' or row.basis_id != basis.id:
+            return
+        if os.environ.get('EDITOR_PASSWORD_KEY_FILE') or enrolled(db,row.member_id):
             return
         if (self.clock() - row.updated_at).total_seconds() > 120:
             row.state = 'FAILED'
@@ -232,7 +267,7 @@ class WorkspaceProvisioner:
         if row.state == 'READY':
             if row.editor_upstream:
                 self._sync_routes(db, row.workspace_id, row.editor_upstream)
-            return _public_status(row, basis, gateway_enabled=True)
+            return self.status_for_basis(db, basis, gateway_enabled=True)
         if row.state == 'PROVISIONING':
             return _public_status(row, basis, gateway_enabled=True)
         if row.state == 'RETIRED':
@@ -256,11 +291,27 @@ class WorkspaceProvisioner:
             raise TaskReviewError('WORK_BASIS_INACTIVE')
         spec = self._build_spec(basis)
         now = self.clock()
+        queued_code = 'PROVISIONING_PASSWORD_QUEUED' if os.environ.get('EDITOR_PASSWORD_KEY_FILE') else 'PROVISIONING_QUEUED'
         row = db.get(models.WorkWorkspaceProvisioning, spec.workspace_id, populate_existing=True)
         if row is not None:
             early = self._existing_row_response(db, actor, basis, row, retry=retry)
             if early is not None:
                 return early
+
+        if not os.environ.get('EDITOR_PASSWORD_KEY_FILE') and enrolled(db,actor.id):
+            raise TaskReviewError('EDITOR_PASSWORD_UNAVAILABLE')
+        if os.environ.get('EDITOR_PASSWORD_KEY_FILE'):
+            # The RPC checks deployment capability only. Runtime probes must still
+            # succeed in the new Editor namespace before its password is installed.
+            from app.editor_password_store import status
+            configured = status(db, actor.id)
+            if not configured['configured']:
+                raise TaskReviewError('EDITOR_PASSWORD_SETUP_REQUIRED')
+            if not configured['available']:
+                raise TaskReviewError('EDITOR_PASSWORD_REFILL_REQUIRED')
+            check = getattr(self.driver,'supports_personal_password',None)
+            if not self.asynchronous or check is None or check(spec) is not True:
+                raise TaskReviewError('EDITOR_PASSWORD_ROUTE_UNVERIFIED')
 
         with self._capacity_reservation_lock(db):
             row = db.get(models.WorkWorkspaceProvisioning, spec.workspace_id, populate_existing=True)
@@ -279,7 +330,7 @@ class WorkspaceProvisioner:
                     db.rollback()
                     raise
                 row.state = 'PROVISIONING'
-                row.failure_code = 'PROVISIONING_QUEUED' if self.asynchronous else None
+                row.failure_code = queued_code if self.asynchronous else None
                 row.updated_at = now
                 db.commit()
             else:
@@ -298,7 +349,7 @@ class WorkspaceProvisioner:
                     source_generation=basis.source_generation,
                     state='PROVISIONING',
                     editor_route_path=None,
-                    failure_code='PROVISIONING_QUEUED' if self.asynchronous else None,
+                    failure_code=queued_code if self.asynchronous else None,
                     created_at=now,
                     updated_at=now,
                 )
@@ -425,4 +476,9 @@ class WorkspaceProvisioner:
         if row is not None and row.state == 'PROVISIONING' and not self.asynchronous:
             self._recover_provisioning(db, row, basis)
             row = db.get(models.WorkWorkspaceProvisioning, row.workspace_id, populate_existing=True)
-        return _public_status(row, basis, gateway_enabled=gateway_enabled)
+        result = _public_status(row, basis, gateway_enabled=gateway_enabled)
+        if row is not None and row.state == 'READY' and (os.environ.get('EDITOR_PASSWORD_KEY_FILE') or enrolled(db,basis.member_id)):
+            from app.editor_password_store import application_state
+            result['editor_password_application'] = application_state(
+                db,basis.member_id,basis.workspace_id,basis.source_generation)
+        return result

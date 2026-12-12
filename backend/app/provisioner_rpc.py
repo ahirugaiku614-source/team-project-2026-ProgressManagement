@@ -3,7 +3,7 @@
 バックエンドへDockerソケットを公開せず、許可されたUUID・メンバーID・世代のみを
 署名付きUDS RPCでプロビジョニングワーカーへ伝達する。ホスト名・URL・パスは送らない。
 """
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 import hashlib
 import hmac
 from pathlib import PurePosixPath
@@ -54,6 +54,27 @@ class ProvisionedRuntime:
     collector_endpoint: str
     container_name: str
 
+
+@dataclass(frozen=True)
+class PersonalCredential:
+    request_id: str
+    version: int
+    phc: str | None = field(default=None, repr=False)
+
+    def metadata(self):
+        return {'request_id': self.request_id, 'version': self.version}
+
+
+def validate_personal(value, *, provision):
+    fields = {'request_id', 'version', 'phc'} if provision else {'request_id', 'version'}
+    if not isinstance(value, dict) or set(value) != fields:
+        reject()
+    uuid_text(value['request_id'])
+    _positive_int(value['version'])
+    if provision and (not isinstance(value['phc'], str) or not re.fullmatch(
+            r'\$argon2id\$v=19\$m=32768,t=3,p=1\$[A-Za-z0-9+/]{22}\$[A-Za-z0-9+/]{43}', value['phc'])):
+        reject()
+
 MAX_FRAME = 64 * 1024
 REQUEST_DOMAIN = b'PROVISIONER_REQUEST_V1\0'
 RESPONSE_DOMAIN = b'PROVISIONER_RESPONSE_V1\0'
@@ -76,9 +97,14 @@ def validate_provision_request(request, now):
     if request.get('operation') == 'RECOVER':
         fields.add('request_id')
         uuid_text(request.get('request_id'))
+    if 'editor_password' in request:
+        if request.get('operation') not in ('PROVISION', 'LOOKUP', 'RECOVER'):
+            reject()
+        fields.add('editor_password')
+        validate_personal(request['editor_password'], provision=request['operation'] == 'PROVISION')
     if set(request) != fields:
         reject()
-    if request['version'] != 1 or request['operation'] not in ('PROVISION', 'VERIFY', 'RETIRE', 'LOOKUP', 'RECOVER'):
+    if request['version'] != 1 or request['operation'] not in ('PROVISION', 'VERIFY', 'RETIRE', 'LOOKUP', 'RECOVER', 'PASSWORD_CAPABILITY'):
         reject()
     for name in ('workspace_id', 'basis_id', 'nonce'):
         uuid_text(request[name])
@@ -136,7 +162,9 @@ class ProvisionerRPCServer:
         if self.authorize(req) is not True:
             reject()
         op = req['operation']
-        if op == 'PROVISION':
+        if op == 'PASSWORD_CAPABILITY':
+            payload = {'supported': self.executor.supports_personal_password()}
+        elif op == 'PROVISION':
             runtime = self.executor.provision(req)
             if not isinstance(runtime, ProvisionedRuntime):
                 reject()
@@ -164,6 +192,8 @@ class ProvisionerRPCServer:
         else:
             self.executor.retire(req)
             payload = {'workspace_id': req['workspace_id'], 'retired': True}
+        if 'editor_password' in req:
+            payload['editor_password'] = {k: req['editor_password'][k] for k in ('request_id', 'version')}
         return pack({'nonce': req['nonce'], 'operation': op, **payload},
                     self.keys.response_key, RESPONSE_DOMAIN, MAX_FRAME)
 
@@ -179,7 +209,7 @@ class RemoteProvisionerDriver:
         self.issuer = ProvisionerAuthorizationIssuer(auth_key)
         self.clock = clock
 
-    def _call(self, operation, workspace_id, basis_id, member_id, team_id, project_id, task_id, source_generation, *, request_id=None):
+    def _call(self, operation, workspace_id, basis_id, member_id, team_id, project_id, task_id, source_generation, *, request_id=None, credential=None):
         now = int(self.clock())
         nonce = str(uuid4())
         req = {
@@ -199,6 +229,11 @@ class RemoteProvisionerDriver:
         }
         if request_id is not None:
             req['request_id'] = str(UUID(request_id))
+        if credential is not None:
+            req['editor_password'] = credential.metadata()
+            if operation == 'PROVISION':
+                req['editor_password']['phc'] = credential.phc
+            validate_personal(req['editor_password'], provision=operation == 'PROVISION')
         req['authorization'] = self.issuer.issue(req)
         from app.submission_uds import UnixSocketTransport
         raw_frame = pack(req, self.keys.request_key, REQUEST_DOMAIN, MAX_FRAME)
@@ -217,12 +252,20 @@ class RemoteProvisionerDriver:
         )
         if not isinstance(reply, dict) or reply.get('nonce') != nonce or reply.get('operation') != operation:
             raise ProviderUnavailable('Provisioner response mismatch')
+        if credential is not None and reply.get('editor_password') != credential.metadata():
+            raise ProviderUnavailable('Credential binding mismatch')
         return reply
+
+    def supports_personal_password(self, spec):
+        reply = self._call('PASSWORD_CAPABILITY', spec.workspace_id, spec.basis_id, spec.member_id,
+                           spec.team_id, spec.project_id, spec.task_id, spec.source_generation)
+        return reply.get('supported') is True
 
     def provision(self, spec):
         reply = self._call(
             'PROVISION', spec.workspace_id, spec.basis_id,
             spec.member_id, spec.team_id, spec.project_id, spec.task_id, spec.source_generation,
+            credential=getattr(spec, 'credential', None),
         )
         return ProvisionedRuntime(
             editor_upstream=validate_internal_upstream(reply.get('editor_upstream'), allowed_schemes=('ws', 'http')),
@@ -239,7 +282,7 @@ class RemoteProvisionerDriver:
 
     def lookup(self, spec):
         reply=self._call('LOOKUP',spec.workspace_id,spec.basis_id,spec.member_id,
-            spec.team_id,spec.project_id,spec.task_id,spec.source_generation)
+            spec.team_id,spec.project_id,spec.task_id,spec.source_generation,credential=getattr(spec,'credential',None))
         if reply.get('workspace_id')!=spec.workspace_id:raise ProviderUnavailable('Provisioning evidence mismatch')
         if reply.get('ready') is not True:return None
         return ProvisionedRuntime(validate_internal_upstream(reply.get('editor_upstream')),
@@ -248,7 +291,7 @@ class RemoteProvisionerDriver:
     def recover(self, spec, request_id):
         reply = self._call('RECOVER', spec.workspace_id, spec.basis_id, spec.member_id,
                            spec.team_id, spec.project_id, spec.task_id, spec.source_generation,
-                           request_id=request_id)
+                           request_id=request_id, credential=getattr(spec, 'credential', None))
         if (reply.get('workspace_id'), reply.get('request_id')) != (spec.workspace_id, request_id):
             raise ProviderUnavailable('Recovery response mismatch')
 

@@ -133,6 +133,24 @@ class EnvironmentTests(unittest.TestCase):
             r=self.request('POST','/environment',{'request_id':key})
             self.assertEqual(r.json()['state'],'PROCESSING');self.assertEqual(initialize.call_count,1)
 
+    def test_password_rotation_blocks_cookie_issuance_and_existing_lease(self):
+        from app.editor_password_store import allocate, configure
+        basis = self.start()
+        sid = self.open_session(basis)
+        access = '/' + basis.id + '/editor-access'
+        result = self.request('POST', access, {'session_id': sid})
+        name = 'work_editor_' + basis.workspace_id
+        headers = {'Cookie': name + '=' + result.cookies[name]}
+        key = bytes(range(32))
+        configure(self.db, basis.member_id, 'synthetic test one', 0, 'initialize', key)
+        allocate(self.db, basis.member_id, basis.workspace_id, basis.source_generation, str(uuid4()), key)
+        configure(self.db, basis.member_id, 'synthetic test two', 1, 'reset', key)
+        self.db.commit()
+        for response in (self.request('POST', access, {'session_id': sid}),
+                         self.client.get('/api/editor-gateway/' + basis.workspace_id, headers=headers)):
+            self.assertEqual(response.status_code, 403)
+            self.assertNotIn('set-cookie', response.headers)
+
     def test_access_cookie_is_short_lived_scoped_and_not_in_json(self):
         b=self.start();sid=self.open_session(b)
         r=self.request('POST','/'+b.id+'/editor-access',{'session_id':sid})

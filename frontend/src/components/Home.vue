@@ -1,5 +1,6 @@
 <template>
   <div class="home-container">
+    <EditorPasswordDialog ref="passwordSetup" />
 
     <!-- 左側メニュー -->
     <aside class="left-panel">
@@ -72,8 +73,8 @@
       <!-- 左下の設定・ログアウトボタン -->
       <p v-if="editorNotice" role="status">{{ editorNotice }}</p>
       <div class="bottom-buttons">
-        <button class="setting-button">
-          設定
+        <button class="setting-button" @click="manageEditorPassword">
+          Editorパスワード設定
         </button>
 
         <button
@@ -383,8 +384,15 @@ import { auth } from "../firebase";
 import { apiRequest } from "../services/api";
 import { registrationStorageKey } from "../services/projectSetup";
 import ProjectChat from "./ProjectChat.vue";
+import EditorPasswordDialog from "./EditorPasswordDialog.vue";
 
 const router = useRouter();
+const passwordSetup = ref(null);
+
+async function manageEditorPassword() {
+  try { await passwordSetup.value.ensure(auth.currentUser, 'manage'); }
+  catch { editorNotice.value = "Editor専用パスワードの設定状態を確認できません。"; }
+}
 
 const myTasks = ref([]);
 const taskLoading = ref(false);
@@ -644,9 +652,11 @@ async function joinTeam() {
       method: "POST",
       body: JSON.stringify({ invite_code: inviteCode.trim() })
     });
+    const joiningUser = auth.currentUser;
     if (await loadTeamMembers(team.id)) {
       memberNotice.value = `${team.name} に参加しました。`;
     }
+    await passwordSetup.value?.ensure(joiningUser);
   } catch (error) {
     memberError.value = error instanceof Error
       ? error.message
@@ -709,11 +719,17 @@ async function goToEditor() {
     return;
   }
   // クリック中にタブを確保し、Homeで認可の定期更新を続ける。
-  const tab = window.open("about:blank", "_blank");
+  function prepareTab() {
+    const opened = window.open("about:blank", "_blank");
+    if (opened) {
+      opened.opener = null;
+      opened.document.title = "エディターを準備しています";
+      opened.document.body.textContent = "エディターを準備しています。";
+    }
+    return opened;
+  }
+  let tab = prepareTab();
   if (!tab) { editorNotice.value = "エディターを開くには、このサイトのポップアップを許可してください。"; return; }
-  tab.opener = null;
-  tab.document.title = "エディターを準備しています";
-  tab.document.body.textContent = "エディターを準備しています。";
   editorModel?.dispose();
   const model = createBrowserWorkflow(() => !tab.closed && auth.currentUser === user ? user : null);
   editorModel = model;
@@ -722,12 +738,28 @@ async function goToEditor() {
   const current = () => editorModel === model && !tab.closed && auth.currentUser === user &&
     editorTarget.value === target;
   try {
-    const url = await prepareHomeEditor(model, target, current);
+    const hooks = {
+      beforePrompt: () => tab.close(),
+      beforeSave: () => {
+        const opened = prepareTab();
+        if (!opened) return false;
+        tab = opened;
+      },
+      saveFailed: () => tab.close()
+    };
+    const ensurePassword = purpose => passwordSetup.value?.ensure(user, purpose, hooks);
+    if (!await ensurePassword('initialize') || !current()) {
+      editorNotice.value = "エディターの準備を中止しました。";
+      return;
+    }
+    const url = await prepareHomeEditor(model, target, current, () => ensurePassword('provision'));
     if (url && current()) {
       tab.location.replace(url);
       editorWindow = tab;
       editorUser = user;
-      editorNotice.value = "エディターを開きました。接続を維持するため、このHome画面を開いたままにしてください。";
+      editorNotice.value = model.state.environment?.editor_password_application === 'pending'
+        ? "このEditorは専用パスワードの反映待ちです。従来のパスワードを使用してください。接続中はHomeを開いたままにしてください。"
+        : "エディターを開きました。接続を維持するため、このHome画面を開いたままにしてください。";
       return;
     }
     editorNotice.value = model.state.error || "対象タスクの担当・所属・準備状態を確認してください。";

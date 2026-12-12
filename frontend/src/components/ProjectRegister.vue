@@ -1,5 +1,6 @@
 <template>
   <div class="register-container">
+    <EditorPasswordDialog ref="passwordSetup" />
     <div class="register-card">
       <h1>{{ isAdditional ? 'チーム・プロジェクト追加登録' : 'チーム・プロジェクト登録' }}</h1>
 
@@ -296,6 +297,7 @@ import { useRouter, useRoute } from 'vue-router'
 import { onAuthStateChanged } from 'firebase/auth'
 import { logoutCurrentUser } from '../services/logout'
 import { auth } from '../firebase'
+import EditorPasswordDialog from './EditorPasswordDialog.vue'
 
 import {
   apiRequest
@@ -311,6 +313,7 @@ import {
 } from '../services/projectSetup'
 
 const router = useRouter()
+const passwordSetup = ref(null)
 const route = useRoute()
 
 const isAdditional = computed(() => route.query.mode === 'add')
@@ -759,6 +762,7 @@ async function joinExistingTeam(session) {
   clearProjectStatusCache()
 
   await loadProjects(session)
+  await passwordSetup.value?.ensure(session.user)
 }
 
 // 登録完了処理
@@ -858,6 +862,9 @@ async function createProject(session) {
 
   joinedTeam.value = team
 
+  if (!await passwordSetup.value?.ensure(session.user)) return
+  assertSession(session)
+
   // 保存済みの操作IDでプロジェクトを作成
   const project = await apiRequest(
     `/api/teams/${operation.teamId}/projects`,
@@ -879,6 +886,8 @@ async function createProject(session) {
 
 // 既存プロジェクトを利用
 async function useExistingProject(session) {
+  if (!await passwordSetup.value?.ensure(session.user)) return
+  assertSession(session)
   const projects = await getTeamProjects(
     joinedTeam.value.id,
     session.user
