@@ -11,6 +11,8 @@ docker --host "$DOCKER_HOST" image inspect --format '{{.Id}}' team-editor-standa
 
 新規Editorのメモリ上限は暫定2 GiB、PID上限は256。12 GiB VMでの既定の予約枠はDBあたり3組で、Editorと192 MiBのCollectorの上限合計は6.5625 GiBとなる。配備前に残り5.4375 GiBでOS、DB、管理サービス、同居環境を収容できるか確認する。既存EditorやUNKNOWNが占有する枠を維持し、既定数の引下げによる自動停止は行わない。
 
+Provisioner設定の `personal_password_network.management_network` には、GatewayとSession Gatewayが共有し、`session-gateway` のaliasが登録された管理ネットワーク名を指定する。省略時は従来の `docker_network` を使う。28478では前者が `ff-e2e-20261212-manager`、後者が `ff-e2e-20261212-editors`。共有TCP Editorの起動・復旧には引き続き後者を使う。
+
 Workspace Trustは初期のRestricted Modeを維持する。コードの作成者と内容を確認できた利用者だけが、対象の作業フォルダーを個別に信頼する。
 
 隔離Chrome試験ではEmmet展開、JavaScript補完、構文診断、自動整形を確認した。信頼解除までのピークは1.86 GiB・162タスク（スレッドを含む）。長時間利用、大規模プロジェクト、複数Editorの同時稼働は未検証。

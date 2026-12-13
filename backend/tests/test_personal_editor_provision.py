@@ -107,6 +107,58 @@ class PersonalNetworkTests(unittest.TestCase):
         rt.editor_auth_mode='none'
         self.assertFalse(rt.supports_personal_password())
 
+    def test_management_network_default(self):
+        self.assertEqual(self.policy.participants(), self.cfg)
+
+    def test_separate_management_network_drives_dns_probe(self):
+        self.runtime.network = 'editors'
+        self.cfg['management_network'] = 'admin'
+        for row in self.roles[:2]:
+            row['NetworkSettings']['Networks']['editors'] = {
+                'NetworkID': 'editor-net', 'Aliases': [], 'IPAddress': '172.23.0.2', 'GwPriority': 0}
+        original = self.policy.run.side_effect
+        def docker(args, check=True):
+            if args == ['inspect', self.ids['session_gateway']]:
+                return SimpleNamespace(stdout=json.dumps([self.roles[1]]))
+            if args[0] == 'info':
+                return SimpleNamespace(stdout='["name=rootless"]')
+            if args[0] == 'network':
+                return SimpleNamespace(stdout='')
+            return original(args, check)
+        self.policy.run.side_effect = docker
+        self.policy.create(self.req)
+        self.assertEqual(self.probes[0][-1], '172.22.0.5')
+        self.assertEqual(self.runtime.network, 'editors')
+
+    def test_wrong_management_network_is_rejected_before_create(self):
+        for name in ('missing', '', None, 'host', 'bad/name', 'admin\n'):
+            with self.subTest(name=name):
+                self.cfg['management_network'] = name
+                with self.assertRaises(ProviderUnavailable):
+                    self.policy.create(self.req)
+        self.assertFalse(self.probes)
+
+    def test_alias_on_other_network_is_insufficient(self):
+        self.cfg['management_network'] = 'selected'
+        for row in self.roles[:2]:
+            row['NetworkSettings']['Networks']['selected'] = {
+                'NetworkID': 'selected-id', 'Aliases': ['session-gateway-extra'], 'GwPriority': 0}
+        with self.assertRaises(ProviderUnavailable):
+            self.policy.create(self.req)
+        self.assertFalse(self.probes)
+
+    def test_shared_tcp_recovery_launch_contract_is_unchanged(self):
+        rt = self.runtime
+        rt.runtime_root = rt.host_runtime_root = Path('runtime')
+        rt._member_workspaces_roots.return_value = (Path('ws'), Path('ws'))
+        rt._request_alias.return_value = 'auto-ed-' + self.ws[:8]
+        req = dict(self.req, member_id=1)
+        before = DockerRuntimeExecutor.build_docker_run_args(rt, req, skip_prepare=True)
+        self.cfg['management_network'] = 'other-admin'
+        after = DockerRuntimeExecutor.build_docker_run_args(rt, req, skip_prepare=True)
+        self.assertEqual(after, before)
+        self.assertEqual(after[after.index('--network') + 1], rt.network)
+
     def test_network_limit_counts_preserved_assets_before_create(self):
         self.cfg['max_networks']=1
         with patch.object(self.policy,'participants',return_value=self.cfg):
