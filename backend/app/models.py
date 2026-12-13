@@ -1,5 +1,7 @@
 
 from sqlalchemy import (
+    Boolean,
+    JSON,
     LargeBinary,
     Column,
     Integer,
@@ -115,6 +117,7 @@ class Team(Base):
     __table_args__ = (UniqueConstraint("created_by", "request_key", name="uq_team_registration_key"),)
 
     created_by = Column(Integer, ForeignKey("users.id"), nullable=True)
+    deleting = Column(Boolean, nullable=False, default=False, server_default=text("false"))
     request_key = Column(String(36), nullable=True)
 
     id = Column(Integer, primary_key=True, index=True)
@@ -137,6 +140,33 @@ class Team(Base):
     )
 
     projects = relationship("Project", back_populates="team")
+
+
+class TeamLeaveOperation(Base):
+    __tablename__ = "team_leave_operations"
+    __table_args__ = (Index("ix_leave_pending", "deletion_pending", "checked_at"),
+                      {"info": {"requires_explicit_migration": True}})
+    operation_id = Column(String(36), primary_key=True)
+    user_id = Column(Integer, nullable=False)
+    # Idempotency receipts outlive the team.
+    team_id = Column(Integer, nullable=False)
+    confirm_delete = Column(Boolean, nullable=False)
+    successor_id = Column(Integer)
+    deletion_pending = Column(Boolean, nullable=False)
+    checked_at = Column(DateTime)
+
+
+class TeamCleanupAsset(Base):
+    __tablename__ = "team_cleanup_assets"
+    __table_args__ = (UniqueConstraint("operation_id", "kind", "target"),
+                      {"info": {"requires_explicit_migration": True}})
+    id = Column(String(36), primary_key=True)
+    operation_id = Column(String(36), ForeignKey("team_leave_operations.operation_id"), nullable=False)
+    kind = Column(String(16), nullable=False)
+    target = Column(String(36), nullable=False)
+    state = Column(String(16), nullable=False)
+    binding = Column(JSON, nullable=False)
+    pins = Column(JSON)
 
 
 class Project(Base):

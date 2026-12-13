@@ -76,6 +76,19 @@ def validate_personal(value, *, provision):
         reject()
 
 ROLLOUT_OPS = {"PASSWORD_INSPECT", "PASSWORD_APPLY", "PASSWORD_STATUS"}
+CLEANUP_OPS = {"CLEANUP_INSPECT", "CLEANUP_APPLY", "CLEANUP_STATUS"}
+
+
+def validate_cleanup_pins(value):
+    if not isinstance(value, dict) or set(value) != {"editor_id", "collector_id", "network_id", "inventory_sha256"}:
+        reject()
+    for key, pin in value.items():
+        if key == "network_id" and pin is None:
+            continue
+        if not isinstance(pin, str) or not re.fullmatch("[0-9a-f]{64}", pin):
+            reject()
+    if value["editor_id"] == value["collector_id"]:
+        reject()
 
 
 def validate_rollout(value, operation, deployed):
@@ -119,18 +132,25 @@ def validate_provision_request(request, now):
     if request.get('operation') == 'RECOVER':
         fields.add('request_id')
         uuid_text(request.get('request_id'))
+    if request.get('operation') in CLEANUP_OPS:
+        fields.update(('operation_id', 'request_id'))
+        uuid_text(request.get('operation_id'))
+        uuid_text(request.get('request_id'))
+        if request['operation'] != 'CLEANUP_INSPECT':
+            fields.add('pins')
+            validate_cleanup_pins(request.get('pins'))
     if request.get("operation") in ROLLOUT_OPS:
         fields.add("rollout")
         validate_personal(request.get("editor_password"), provision=False)
         validate_rollout(request.get("rollout"), request["operation"], request["editor_password"])
     if 'editor_password' in request:
-        if request.get('operation') not in {'PROVISION', 'LOOKUP', 'RECOVER'} | ROLLOUT_OPS:
+        if request.get('operation') not in {'PROVISION', 'LOOKUP', 'RECOVER'} | ROLLOUT_OPS | CLEANUP_OPS:
             reject()
         fields.add('editor_password')
         validate_personal(request['editor_password'], provision=request['operation'] == 'PROVISION')
     if set(request) != fields:
         reject()
-    if request['version'] != 1 or request['operation'] not in {'PROVISION', 'VERIFY', 'RETIRE', 'LOOKUP', 'RECOVER', 'PASSWORD_CAPABILITY'} | ROLLOUT_OPS:
+    if request['version'] != 1 or request['operation'] not in {'PROVISION', 'VERIFY', 'RETIRE', 'LOOKUP', 'RECOVER', 'PASSWORD_CAPABILITY'} | ROLLOUT_OPS | CLEANUP_OPS:
         reject()
     for name in ('workspace_id', 'basis_id', 'nonce'):
         uuid_text(request[name])
@@ -188,7 +208,11 @@ class ProvisionerRPCServer:
         if self.authorize(req) is not True:
             reject()
         op = req['operation']
-        if op in ROLLOUT_OPS:
+        if op in CLEANUP_OPS:
+            payload = self.executor.team_cleanup(req)
+            payload.update({k: req[k] for k in ('workspace_id', 'basis_id', 'team_id', 'project_id',
+                                                  'task_id', 'member_id', 'source_generation', 'request_id', 'operation_id')})
+        elif op in ROLLOUT_OPS:
             payload = self.executor.password_rollout(req)
         elif op == 'PASSWORD_CAPABILITY':
             payload = {'supported': self.executor.supports_personal_password()}
@@ -237,7 +261,7 @@ class RemoteProvisionerDriver:
         self.issuer = ProvisionerAuthorizationIssuer(auth_key)
         self.clock = clock
 
-    def _call(self, operation, workspace_id, basis_id, member_id, team_id, project_id, task_id, source_generation, *, request_id=None, credential=None, rollout=None):
+    def _call(self, operation, workspace_id, basis_id, member_id, team_id, project_id, task_id, source_generation, *, request_id=None, credential=None, rollout=None, cleanup=None):
         now = int(self.clock())
         nonce = str(uuid4())
         req = {
@@ -257,6 +281,8 @@ class RemoteProvisionerDriver:
         }
         if rollout is not None:
             req["rollout"] = rollout
+        if cleanup is not None:
+            req.update(cleanup)
         if request_id is not None:
             req['request_id'] = str(UUID(request_id))
         if credential is not None:
@@ -269,7 +295,7 @@ class RemoteProvisionerDriver:
         raw_frame = pack(req, self.keys.request_key, REQUEST_DOMAIN, MAX_FRAME)
         if isinstance(self.transport, UnixSocketTransport):
             max_to = getattr(self.transport, 'max_timeout', 10)
-            rpc_timeout = max_to if operation in {'PROVISION', 'RECOVER'} | ROLLOUT_OPS else min(10, max_to)
+            rpc_timeout = max_to if operation in {'PROVISION', 'RECOVER'} | ROLLOUT_OPS | CLEANUP_OPS else min(10, max_to)
             raw_reply = self.transport.exchange(
                 raw_frame, timeout=rpc_timeout, max_response=MAX_FRAME + 4,
                 distinguish_timeout=(operation == 'PROVISION'),
@@ -301,6 +327,27 @@ class RemoteProvisionerDriver:
         reply = self._call('PASSWORD_CAPABILITY', spec.workspace_id, spec.basis_id, spec.member_id,
                            spec.team_id, spec.project_id, spec.task_id, spec.source_generation)
         return reply.get('supported') is True
+
+    def team_cleanup(self, spec, request_id, operation_id, action, pins=None):
+        operation = 'CLEANUP_' + action
+        if operation not in CLEANUP_OPS:
+            reject()
+        uuid_text(operation_id)
+        cleanup = {'operation_id': operation_id}
+        if action != 'INSPECT':
+            validate_cleanup_pins(pins)
+            cleanup['pins'] = pins
+        fields = ('workspace_id', 'basis_id', 'member_id', 'team_id', 'project_id', 'task_id', 'source_generation')
+        reply = self._call(operation, *(getattr(spec, k) for k in fields), request_id=request_id,
+                           credential=getattr(spec, 'credential', None), cleanup=cleanup)
+        if (any(reply.get(k) != getattr(spec, k) for k in fields)
+                or (reply.get('request_id'), reply.get('operation_id')) != (request_id, operation_id)
+                or reply.get('state') not in ('MISSING', 'PREPARED', 'IN_PROGRESS', 'UNKNOWN', 'COMPLETE')):
+            reject()
+        validate_cleanup_pins(reply.get('pins'))
+        if pins is not None and reply['pins'] != pins:
+            reject()
+        return {'state': reply['state'], 'pins': reply['pins']}
 
     def provision(self, spec):
         reply = self._call(

@@ -135,6 +135,7 @@ class DockerRuntimeExecutor:
 
     @bounded_runtime(PROVISIONING_BUDGET_SECONDS, rpc_seconds=PROVISIONING_RPC_SECONDS)
     def password_rollout(self, req):
+        self._guard_cleanup(req)
         from app.ready_password_runtime import handle
         return handle(self,req)
 
@@ -255,6 +256,7 @@ class DockerRuntimeExecutor:
 
     @bounded_runtime(PROVISIONING_BUDGET_SECONDS, rpc_seconds=PROVISIONING_RPC_SECONDS)
     def recover(self, req):
+        self._guard_cleanup(req)
         self.require_readiness_configuration()
         ws = str(UUID(req['workspace_id']))
         runtime = ProvisionedRuntime(
@@ -408,6 +410,7 @@ from app import models
 from sqlalchemy import text
 request=json.load(sys.stdin);uid=request.pop('owner_uid');client=request.pop('client_uid')
 endpoint=request.pop('endpoint');basis_id=request.pop('basis_id');request_id=request.pop('recovery_request', None)
+cleanup=request.pop('cleanup', None)
 if (os.geteuid(),os.getegid())!=(client,client):raise RuntimeError('Non-root client identity mismatch')
 settings=json.loads(private_bytes(sys.argv[1],65536));templates=settings['collector_templates']
 tpl=templates.get(str(request['target']['student_id'])) or templates.get('default')
@@ -419,7 +422,11 @@ with SessionLocal() as db:
  if request_id is not None:
   from app.provisioning_jobs import require_original_request
   require_original_request(db,row,request_id)
- basis=_authorized(db,row)
+ if cleanup is None:
+  basis=_authorized(db,row)
+ else:
+  from app.team_cleanup import cleanup_readiness_basis
+  basis=cleanup_readiness_basis(db,row,*cleanup)
  expected={'team_id':basis.team_id,'project_id':basis.project_id,'task_id':basis.task_id,'student_id':basis.member_id,'folder_path':basis.folder_path}
  if expected!=request['target'] or basis.source_generation!=request['generation']:raise RuntimeError('Current target mismatch')
  if row.state=='READY' and row.collector_endpoint!=endpoint:raise RuntimeError('Endpoint mismatch')
@@ -439,6 +446,8 @@ print('READY',end='')
                  'endpoint':str(PurePosixPath(self.backend_collector_sockets_root)/ws/'socket'/'collect.sock')}
         if req.get('operation') == 'RECOVER':
             request['recovery_request'] = req['request_id']
+        if req.get('operation') in ('CLEANUP_INSPECT', 'CLEANUP_APPLY'):
+            request['cleanup'] = [req['operation_id'], req['request_id']]
         args=['docker','exec','-i',self.readiness_client_container,'python','-B','-c',script,self.readiness_client_settings]
         result=self._run_command(args,input=json.dumps(request),capture_output=True,text=True,timeout=3)
         return result.returncode==0 and result.stdout=='READY'
@@ -449,7 +458,7 @@ print('READY',end='')
         if hasattr(os, 'chown') and os.geteuid() == 0:
             os.chown(path, uid, uid)
 
-    def _write_routes_and_reload(self, updates):
+    def _write_routes_and_reload(self, updates, *, expected=None, activation=None):
         routes = {}
         if self.routes_file.exists():
             try:
@@ -457,7 +466,11 @@ print('READY',end='')
                 if isinstance(loaded, dict):
                     routes.update(loaded)
             except Exception:
+                if expected is not None:
+                    raise ProviderUnavailable('Unable to verify current gateway routes') from None
                 pass
+        if expected is not None and routes != expected:
+            raise ProviderUnavailable('Gateway routes changed')
         for k, v in self.static_routes.items():
             routes.setdefault(k, v)
         for ws_id, val in updates.items():
@@ -474,7 +487,10 @@ print('READY',end='')
             os.fsync(stream.fileno())
         os.replace(tmp_routes, self.routes_file)
 
-        self._apply_gateway_routes(routes)
+        if activation is None:
+            self._apply_gateway_routes(routes)
+        else:
+            self._apply_gateway_routes(routes, activation=activation)
 
     def _apply_gateway_routes(self, routes, *, activation=None):
         # nginx.conf再生成（動的ルート群）
@@ -834,6 +850,7 @@ fd=os.open('.',os.O_RDONLY|os.O_DIRECTORY);os.fsync(fd);os.close(fd)"""
 
     @bounded_runtime(PROVISIONING_BUDGET_SECONDS,rpc_seconds=PROVISIONING_RPC_SECONDS)
     def provision(self, req):
+        self._guard_cleanup(req)
         self.require_readiness_configuration()
         ws = str(UUID(req['workspace_id']))
         container = self._container_name(ws)
@@ -939,8 +956,18 @@ fd=os.open('.',os.O_RDONLY|os.O_DIRECTORY);os.fsync(fd);os.close(fd)"""
             return cres.returncode == 0 and cres.stdout.strip() == 'true'
         return True
 
+    @bounded_runtime(PROVISIONING_BUDGET_SECONDS, rpc_seconds=PROVISIONING_RPC_SECONDS)
+    def team_cleanup(self, req):
+        from app.team_cleanup_runtime import cleanup
+        return cleanup(self, req)
+
+    def _guard_cleanup(self, req):
+        if os.path.lexists(self.routes_file.parent / 'team-cleanups' / (str(UUID(req['workspace_id'])) + '.json')):
+            raise ProviderUnavailable('Workspace cleanup has claimed this workspace')
+
     @bounded_runtime(8,rpc_seconds=10)
     def retire(self, req):
+        self._guard_cleanup(req)
         ws = str(UUID(req['workspace_id']))
         container = self._container_name(ws)
         self._run_docker(['stop', '--time', '5', container], check=False)
