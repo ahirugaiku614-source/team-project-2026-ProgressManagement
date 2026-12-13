@@ -30,7 +30,7 @@ clearInterval(timer);server.close();server.closeAllConnections();}},100);"""
 
 
 PROBE = r"""import errno,http.client,socket,sys
-host,mode,workspace,alias=sys.argv[1:]
+path,host,mode,workspace,alias=sys.argv[1:]
 if mode=='allow' and {r[4][0] for r in socket.getaddrinfo(alias,8080,type=socket.SOCK_STREAM)}!={host}:
  sys.exit(2)
 with socket.socket() as s:
@@ -40,8 +40,11 @@ with socket.socket() as s:
   sys.exit(0 if mode=='deny' and (isinstance(e,TimeoutError) or e.errno in
    (errno.ECONNREFUSED,errno.EHOSTUNREACH,errno.ENETUNREACH,errno.ETIMEDOUT)) else 2)
  if mode=='deny': sys.exit(2)
- s.sendall(b'GET /isolation-check HTTP/1.0\r\nHost: fixture\r\n\r\n')
+ s.sendall(('GET '+path+' HTTP/1.0\r\nHost: fixture\r\n\r\n').encode())
  r=http.client.HTTPResponse(s);r.begin()
+ if path=='/healthz':
+  import json
+  sys.exit(0 if r.status==200 and json.loads(r.read(4096)).get('status') in ('alive','expired') else 2)
  sys.exit(0 if r.status==200 and r.read(128)==workspace.encode() else 2)
 """
 
@@ -131,14 +134,18 @@ class PasswordNetwork:
         for key in ('gateway', 'session_gateway'):
             self.run(['network', 'connect', '--gw-priority=-100', net, cfg[key]])
 
-    def topology(self, req):
+    def topology(self, req, *, stopped_editor_id=None):
         cfg = self.participants()
         ws = req['workspace_id']
         network = network_name(self.runtime.prefix, ws)
         editor = json.loads(self.run(['inspect', self.runtime._container_name(ws)]).stdout)[0]
         net = json.loads(self.run(['network', 'inspect', network]).stdout)[0]
         host = editor['HostConfig']
-        expected = {editor['Id'], cfg['gateway'], cfg['session_gateway']}
+        stopped = (stopped_editor_id is not None and editor['Id'] == stopped_editor_id
+                   and editor['State']['Status'] == 'exited')
+        expected = {cfg['gateway'], cfg['session_gateway']}
+        if not stopped:
+            expected.add(editor['Id'])
         if (net['Name'] != network or net['Driver'] != 'bridge' or net['Scope'] != 'local'
                 or net['EnableIPv6'] or net['Options'].get('com.docker.network.bridge.gateway_mode_ipv4') != 'nat'
                 or net['Labels'].get('team.personal-password-network') != 'v1'
@@ -147,17 +154,19 @@ class PasswordNetwork:
                 or set(editor['NetworkSettings']['Networks']) != {network}
                 or editor['NetworkSettings']['Networks'][network]['NetworkID'] != net['Id']
                 or editor['Config']['Labels'].get('team.provisioning.binding') != self.runtime._binding(req)
-                or editor['Image'] != self.runtime.editor_image or editor['State']['Running'] is not True
+                or editor['Image'] != self.runtime.editor_image or not (editor['State']['Running'] is True or stopped)
                 or host['NetworkMode'] != network or host['Privileged'] or host['CapAdd']
                 or host['CapDrop'] != ['ALL'] or host['PortBindings'] or host['PublishAllPorts']
-                or any(editor['NetworkSettings']['Ports'].values())):
+                or any((editor['NetworkSettings']['Ports'] or {}).values())):
             denied()
+        if stopped:
+            return editor['Id'], net['Id'], None, editor['State']['StartedAt'], editor['RestartCount']
         address = IPv4Address(editor['NetworkSettings']['Networks'][network]['IPAddress'])
         if not address.is_private or address.is_loopback or address.is_unspecified:
             denied()
         return editor['Id'], net['Id'], str(address), editor['State']['StartedAt'], editor['RestartCount']
 
-    def measure(self, req):
+    def measure(self, req, *, ready=False):
         cfg = self.pins()
         before = self.topology(req)
         def probe(role):
@@ -166,8 +175,8 @@ class PasswordNetwork:
             return self.run(['run', '--rm', '--pull', 'never', '--read-only', '--cap-drop', 'ALL',
                 '--security-opt', 'no-new-privileges:true', '--user', '65534:65534', '--pids-limit', '12',
                 '--memory', '48m', '--network', 'container:' + cfg[role], '--entrypoint', 'python',
-                cfg['probe_image'], '-IB', '-c', PROBE, before[2], mode, req['workspace_id'],
-                self.runtime._request_alias(req)], check=False)
+                cfg['probe_image'], '-IB', '-c', PROBE, '/healthz' if ready else '/isolation-check',
+                before[2], mode, req['workspace_id'], self.runtime._request_alias(req)], check=False)
         # 存在がまだ証明されていないlistenerに対する接続失敗は拒否の証拠にならない。
         with ThreadPoolExecutor(max_workers=2) as pool:
             def pair(roles):

@@ -90,6 +90,26 @@ class EditorPasswordSlot(Base):
     request_id = Column(String(36))
 
 
+class EditorPasswordRollout(Base):
+    __tablename__ = "editor_password_rollouts"
+    __table_args__ = (UniqueConstraint("slot_id", "target_version"),
+                      CheckConstraint("target_version > deployed_version AND deployed_version > 0"),
+                      CheckConstraint("(state = 'RESERVED' AND envelope IS NOT NULL) OR "
+                                      "(state = 'APPLIED' AND envelope IS NULL)"),
+                      {"info": {"requires_explicit_migration": True}})
+
+    operation_id = Column(String(36), primary_key=True)
+    slot_id = Column(String(36), ForeignKey("editor_password_slots.id", ondelete="RESTRICT"), nullable=False)
+    deployed_version = Column(Integer, nullable=False)
+    target_version = Column(Integer, nullable=False)
+    container_id = Column(String(64), nullable=False)
+    binding = Column(String(64), nullable=False)
+    files = Column(String(64), nullable=False)
+    state = Column(String(16), nullable=False)
+    envelope = Column(LargeBinary)
+    stopped_at = Column(DateTime)
+
+
 class Team(Base):
     __tablename__ = "teams"
     __table_args__ = (UniqueConstraint("created_by", "request_key", name="uq_team_registration_key"),)

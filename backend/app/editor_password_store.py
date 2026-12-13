@@ -154,6 +154,17 @@ def allocate(db, user_id, workspace, generation, request_id, key):
     return slot.version, value
 
 
+def deployment_version(db, slot):
+    from app.models import EditorPasswordRollout
+    from sqlalchemy import inspect, func
+    if inspect(db.connection()).has_table(EditorPasswordRollout.__tablename__):
+        original = db.scalar(select(func.min(EditorPasswordRollout.deployed_version))
+                             .filter_by(slot_id=slot.id))
+        if original is not None:
+            return original
+    return slot.version
+
+
 def mark_applied(db, user_id, workspace, generation, request_id, version):
     """署名付き最終照合が成立した起動だけを、READY確定と同じトランザクションで記録する。"""
     account = _locked_account(db, user_id)

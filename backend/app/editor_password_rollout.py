@@ -1,5 +1,7 @@
 """既存READY Editorのパスワード反映前の照合。設定やデータを変更する操作は持たない。"""
 import argparse
+from dataclasses import replace
+from app.provisioner_rpc import PersonalCredential
 from datetime import datetime, timezone
 import hashlib
 import json
@@ -61,9 +63,21 @@ def inspect_ready(db, workspace, basis_id, generation, request_id, driver=None):
     report["active_sessions"] = sessions
     if sessions:
         issues.append("ACTIVE_EDITING_SESSION")
+    slot = db.scalar(select(models.EditorPasswordSlot).filter_by(workspace_id=workspace, generation=generation))
+    spec = WorkspaceProvisioner(driver)._build_spec(basis)
+    if slot is not None:
+        account = db.get(models.EditorPasswordAccount, row.member_id)
+        if account is None or slot.user_id != row.member_id or slot.request_id != request_id:
+            issues.append("CREDENTIAL_BINDING_MISMATCH")
+            return report
+        version = slot.version
+        report.update(assigned_version=version, current_version=account.version, slot_state=slot.state)
+        from app.editor_password_store import deployment_version
+        report["deployed_version"] = deployment_version(db, slot)
+        spec = replace(spec, credential=PersonalCredential(request_id, report["deployed_version"]))
     if driver is not None:
         try:
-            receipt = driver.lookup(WorkspaceProvisioner(driver)._build_spec(basis))
+            receipt = driver.lookup(spec)
         except (ProviderUnavailable, ValueError, OSError):
             receipt = None
         report["lookup_matches"] = bool(receipt and receipt.container_name == row.container_name
@@ -90,7 +104,25 @@ def main():
     parser.add_argument("--request", required=True, type=UUID)
     parser.add_argument("--settings", help="既存の管理設定。指定時のみ署名付きLOOKUPを追加する。")
     parser.add_argument("--compare-binding", help="前回のdb_binding_sha256。保存ファイルの照合とは別に扱う。")
+    parser.add_argument("--credential-version", type=int, help="接続停止の対象資格情報版")
+    parser.add_argument("--rollout", choices=("inspect","status","apply","stop"),
+                        help="専用bridgeの管理操作。省略時は従来の読取り専用照合")
+    parser.add_argument("--operation-id", type=UUID)
+    parser.add_argument("--container-id", help="配備時の独立記録で照合した完全コンテナID")
+    parser.add_argument("--files", help="inspectで取得した保存ファイル目録のSHA-256")
+    parser.add_argument("--quiescent",action="store_true",help="未保存編集と処理中操作がないことを現地確認済み")
     args = parser.parse_args()
+    if args.rollout:
+        import re
+        if not args.operation_id or not args.settings or not re.fullmatch("[0-9a-f]{64}", args.container_id or ""):
+            parser.error("操作ID・管理設定・完全コンテナIDが必要です")
+        if args.rollout == "stop" and (args.credential_version or 0) < 1:
+            parser.error("停止する資格情報版を指定してください")
+        if args.rollout=="apply" and not (args.quiescent and args.compare_binding and args.files):
+            parser.error("事前照合結果と作業停止の確認が必要です")
+        for name in ("workspace","basis","request","operation_id"):
+            setattr(args,name,str(getattr(args,name)))
+        args.binding=args.compare_binding
     if args.generation < 1:
         parser.error("世代には正の値が必要です")
     try:
@@ -98,6 +130,24 @@ def main():
         if args.settings:
             settings = json.loads(private_bytes(args.settings, 65536))
             driver = build_remote_provisioner_driver(settings["provisioner"], enabled=True)
+        if args.rollout:
+            import os
+            from app.editor_password_store import load_key
+            from app.ready_password_apply import run
+            with SessionLocal() as db:
+                if args.rollout=="apply":
+                    key=load_key(os.environ.get("EDITOR_PASSWORD_KEY_FILE",""))
+                    with db.begin():
+                        run(db,driver,"reserve",args,key)
+                    with db.begin():
+                        report=run(db,driver,"apply",args,key)
+                elif args.rollout == "stop":
+                    with db.begin():
+                        report = run(db, driver, "stop", args)
+                else:
+                    report=run(db,driver,args.rollout,args)
+            print(json.dumps(report,ensure_ascii=False))
+            return 0
         with SessionLocal() as db:
             if db.get_bind().dialect.name == "postgresql":
                 db.execute(text("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY"))
@@ -105,8 +155,9 @@ def main():
                                    str(args.request), driver)
             if args.compare_binding and report["db_binding_sha256"] != args.compare_binding:
                 report["blockers"].append("DB_BINDING_CHANGED")
-    except (OSError, ValueError, KeyError, ProviderUnavailable, SQLAlchemyError):
-        print("事前確認を完了できません。切替は保留です。")
+    except Exception:
+        # RPC例外の本文やSQLパラメータを表示しない。書込み結果は同じ操作IDで照会する。
+        print("照合を完了できません。同じ操作IDで状態を確認してください。")
         return 1
     print(json.dumps(report, ensure_ascii=False))
     return 2 if report["blockers"] else 0
