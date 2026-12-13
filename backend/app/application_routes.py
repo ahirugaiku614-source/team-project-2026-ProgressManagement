@@ -22,12 +22,14 @@ from app.change_request_reviews import decide_change_request, ReviewForbidden, R
 from app.change_request_integration import integrate_change_request
 from app.review_git import ReviewInvalid, ReviewLimit
 from app.project_storage import get_project_storage, ProjectStorage, StorageConflict, StorageUnavailable
+from app.team_leave import lock_team, router as team_leave_router
 
 # 従来の初期テーブルだけを自動生成する。レビュー判定テーブルは自動reloadで
 # 稼働DBへ作成せず、003マイグレーションを明示的に適用した場合だけ利用する。
 create_startup_tables(engine)
 
 app = FastAPI()
+app.include_router(team_leave_router)
 
 
 @app.exception_handler(RequestValidationError)
@@ -346,13 +348,9 @@ def join_team(
         )
 
     # 招待コードからチームを検索
-    team = (
-        db.query(models.Team)
-        .filter(models.Team.invite_code == join_in.invite_code)
-        .first()
-    )
+    team = lock_team(db, models.Team.invite_code == join_in.invite_code)
 
-    if not team:
+    if not team or team.deleting:
         raise HTTPException(
             status_code=404,
             detail="Invalid invitation code."
@@ -460,8 +458,8 @@ def get_project_team_member(
     if not user:
         raise HTTPException(status_code=404, detail="User not found")
 
-    team = db.query(models.Team).filter(models.Team.id == team_id).first()
-    if not team:
+    team = lock_team(db, models.Team.id == team_id, shared=True)
+    if not team or team.deleting:
         raise HTTPException(status_code=404, detail="Team not found")
 
     membership = db.query(models.TeamMember).filter(
@@ -1122,11 +1120,9 @@ def create_team_task(
         raise HTTPException(status_code=404, detail="User not found")
 
     # チームの存在確認
-    team = db.query(models.Team).filter(
-        models.Team.id == team_id
-    ).first()
+    team = lock_team(db, models.Team.id == team_id, shared=True)
 
-    if not team:
+    if not team or team.deleting:
         raise HTTPException(status_code=404, detail="Team not found")
 
     # ログインユーザーのチーム所属確認
@@ -1259,7 +1255,10 @@ def update_team_task(
     if not user:
         raise HTTPException(status_code=404, detail="User not found")
 
-    # チームへの所属確認
+    # 担当者の所属確認から更新確定まで脱退と競合させない。
+    team = lock_team(db, models.Team.id == team_id, shared=True)
+    if team is not None and team.deleting:
+        raise HTTPException(status_code=404, detail="Team not found")
     membership = db.query(models.TeamMember).filter(
         models.TeamMember.team_id == team_id,
         models.TeamMember.user_id == user.id

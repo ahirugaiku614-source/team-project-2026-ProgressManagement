@@ -1,6 +1,8 @@
 <template>
   <div class="home-container">
     <EditorPasswordDialog ref="passwordSetup" />
+    <TeamLeaveDialog v-if="leaveTarget" :team-id="leaveTarget.id" :request="leaveTarget.request"
+      @close="leaveTarget = null" @left="afterLeave" />
 
     <!-- 左側メニュー -->
     <aside class="left-panel">
@@ -267,6 +269,9 @@
               <span class="plus-icon">＋</span>
               {{ isJoiningTeam ? '参加処理中...' : '招待コードでチームに参加' }}
             </button>
+            <button v-if="selectedTeam && teamListStatus === 'success'" class="leave-team-button"
+              type="button" :disabled="isLoadingMembers || isJoiningTeam || editorBusy || taskLoading"
+              @click="openLeaveDialog">チームから脱退する</button>
             <p v-if="memberNotice" class="member-message">
               {{ memberNotice }}
             </p>
@@ -382,9 +387,10 @@ import { logoutCurrentUser } from "../services/logout";
 
 import { auth } from "../firebase";
 import { apiRequest } from "../services/api";
-import { registrationStorageKey } from "../services/projectSetup";
+import { clearProjectStatusCache, registrationStorageKey } from "../services/projectSetup";
 import ProjectChat from "./ProjectChat.vue";
 import EditorPasswordDialog from "./EditorPasswordDialog.vue";
+import TeamLeaveDialog from "./TeamLeaveDialog.vue";
 
 const router = useRouter();
 const passwordSetup = ref(null);
@@ -481,6 +487,48 @@ const memberNotice = ref("");
 const selectedTeam = computed(() =>
   teamOptions.value.find(team => team.id === selectedTeamId.value) || null
 );
+
+const leaveTarget = ref(null);
+
+function openLeaveDialog() {
+  const user = auth.currentUser;
+  if (!user || !selectedTeam.value || leaveTarget.value) return;
+  leaveTarget.value = {
+    id: selectedTeam.value.id,
+    uid: user.uid,
+    request: (path, options) => apiRequest(path, options, user),
+  };
+}
+
+async function afterLeave(result) {
+  const target = leaveTarget.value;
+  leaveTarget.value = null;
+  if (!target || result.team_id !== target.id || auth.currentUser?.uid !== target.uid) return;
+  if (getSavedSelection()?.team_id === target.id) {
+    try { localStorage.removeItem(`${registrationStorageKey(auth.currentUser)}:selected-project`); }
+    catch { /* 保存領域にアクセスできない場合も、再取得した所属を使う。 */ }
+  }
+  if (editorModel?.state.teamId === target.id) {
+    editorModel.dispose();
+    editorModel = null;
+    editorWindow = null;
+  }
+  clearProjectStatusCache();
+  editorChoice.value = "";
+  editorNotice.value = "";
+  projectName.value = "";
+  myTasks.value = myTasks.value.filter(task => task.teamId !== target.id);
+  const loaded = await loadTeamMembers();
+  if (auth.currentUser?.uid !== target.uid) return;
+  memberNotice.value = result.deletion_pending
+    ? "チームから脱退しました。関連データの削除を受け付けました。"
+    : "チームから脱退しました。";
+  if (loaded && !teamOptions.value.length) {
+    await router.replace({ name: "ProjectRegister" });
+    return;
+  }
+  await loadMyTasks();
+}
 
 function getSavedSelection() {
   const user = auth.currentUser;
@@ -1463,6 +1511,15 @@ button:hover {
 .add-member-button:disabled {
   cursor: wait;
   opacity: 0.7;
+}
+
+.leave-team-button {
+  margin: 12px 0 0 12px;
+  padding: 7px 10px;
+  background: white;
+  color: #9f2525;
+  border: 1px solid #cbd5e1;
+  border-radius: 6px;
 }
 
 .add-member-button:hover {

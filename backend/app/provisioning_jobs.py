@@ -90,7 +90,9 @@ def process_one(provisioner,db,*,stop_requested=lambda:False, recovery=None):
     """一件だけ進める。着手後の例外や応答喪失ではPROVISIONを再送しない。"""
     with execution_lock(db) as acquired:
         if not acquired or stop_requested():return False
-        rows=db.query(models.WorkWorkspaceProvisioning).filter_by(state='PROVISIONING')
+        rows=db.query(models.WorkWorkspaceProvisioning).filter_by(state='PROVISIONING').filter(
+            ~db.query(models.Team.id).filter(models.Team.id == models.WorkWorkspaceProvisioning.team_id,
+                                             models.Team.deleting.is_(True)).exists())
         if recovery is not None:
             workspace, request_id = recovery
             row = rows.filter_by(workspace_id=workspace, failure_code=UNKNOWN).one_or_none()
@@ -192,9 +194,15 @@ class ProvisioningRunner:
         self.provisioner=provisioner;self.session_factory=session_factory;self.stop=threading.Event()
         self.thread=threading.Thread(target=self.run,name='durable-provisioning',daemon=True)
     def run(self):
+        from app.team_cleanup import process_cleanup
         while not self.stop.is_set():
             try:
-                with self.session_factory() as db:process_one(self.provisioner,db,stop_requested=self.stop.is_set)
+                if self.provisioner is not None:
+                    with self.session_factory() as db:
+                        process_one(self.provisioner, db, stop_requested=self.stop.is_set)
+                if not self.stop.is_set():
+                    with self.session_factory() as db:
+                        process_cleanup(db, self.provisioner)
             except Exception as error:
                 # 生例外・認証情報は出力せず、永続台帳を成功/失敗へ推測で書き換えない。
                 logging.getLogger(__name__).warning('配備ジョブの確認を保留しました (%s)',type(error).__name__)

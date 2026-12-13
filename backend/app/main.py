@@ -17,11 +17,19 @@ from app.message_retention_scheduler import MessageRetentionScheduler
 @asynccontextmanager
 async def lifespan(_app):
     scheduler = MessageRetentionScheduler(_routes.engine)
+    cleanup_runner = None
     if os.environ.get('PHASE1_LEASE_BACKEND_ONLY') != '1':
         scheduler.start()
+        if not getattr(_app.state, 'has_provisioning_runner', False):
+            from app.db.database import SessionLocal
+            from app.provisioning_jobs import ProvisioningRunner
+            cleanup_runner = ProvisioningRunner(None, SessionLocal)
+            cleanup_runner.start()
     try:
         yield
     finally:
+        if cleanup_runner is not None:
+            cleanup_runner.close()
         scheduler.stop()
 
 

@@ -16,3 +16,5 @@ Provisioner設定の `personal_password_network.management_network` には、Gat
 Workspace Trustは初期のRestricted Modeを維持する。コードの作成者と内容を確認できた利用者だけが、対象の作業フォルダーを個別に信頼する。
 
 隔離Chrome試験ではEmmet展開、JavaScript補完、構文診断、自動整形を確認した。信頼解除までのピークは1.86 GiB・162タスク（スレッドを含む）。長時間利用、大規模プロジェクト、複数Editorの同時稼働は未検証。
+チーム削除用のProvisioner設定 `team_cleanup_management_containers` には、workspaceなどの親ディレクトリをmountする管理コンテナの完全な固定IDを、起動契約を確認して登録する。停止・保全中のコンテナも照合対象となる。対象自身のディレクトリやその配下をmountする別コンテナがある場合、削除は保留される。管理コンテナの交換時は固定IDを再確認する。UNKNOWNや旧契約を照合できない場合は証跡と予約を保持する。
+28478のTask8・9のCollectorは `/run/collector/collect.sock` を永続bind mountに作成する。通常停止でもパスが残り、既存パスを検出すると次回起動を拒否する。容量確保の一時休止はEditorだけを対象とし、Collectorは稼働を維持する。

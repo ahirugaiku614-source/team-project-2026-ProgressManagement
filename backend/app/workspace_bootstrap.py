@@ -223,6 +223,7 @@ def install_backend(app,member_resolver,settings,*,enabled=False,collectors=(),g
         runner=None
         if not lease_only and provisioner is not None and getattr(provisioner,'asynchronous',False):
             from app.provisioning_jobs import ProvisioningRunner
+            target_app.state.has_provisioning_runner = True
             runner=ProvisioningRunner(provisioner,SessionLocal);runner.start()
         try:
             if previous_lifespan is not None:

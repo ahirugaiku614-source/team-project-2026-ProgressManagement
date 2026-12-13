@@ -266,6 +266,135 @@ class ProjectStorage:
             result.update(user_id=user_id, workspace_state=workspace)
         return result
 
+    @staticmethod
+    def _pin(fd):
+        info = os.fstat(fd)
+        with open(f"/proc/self/fdinfo/{fd}", encoding="ascii") as metadata:
+            mount = next(line.split()[1] for line in metadata if line.startswith("mnt_id:"))
+        return [info.st_dev, info.st_ino, mount]
+
+    def _cleanup_tree(self, fd, mount, *, remove=False):
+        if self._pin(fd)[2] != mount:
+            raise StorageConflict("Nested mount in project storage")
+        for name in os.listdir(fd):
+            info = os.stat(name, dir_fd=fd, follow_symlinks=False)
+            if stat.S_ISDIR(info.st_mode):
+                with self._directory(fd, name) as child:
+                    self._cleanup_tree(child, mount, remove=remove)
+                if remove:
+                    os.rmdir(name, dir_fd=fd)
+            elif stat.S_ISREG(info.st_mode) and info.st_nlink == 1:
+                leaf = os.open(name, os.O_PATH | os.O_NOFOLLOW, dir_fd=fd)
+                try:
+                    opened = os.fstat(leaf)
+                    if (not os.path.samestat(info, opened) or self._pin(leaf)[2] != mount):
+                        raise StorageConflict("File identity or mount changed")
+                finally:
+                    os.close(leaf)
+                if remove:
+                    os.unlink(name, dir_fd=fd)
+            else:
+                raise StorageConflict("Unexpected project asset")
+
+    def cleanup_project(self, project_id, operation_id, pins=None):
+        """管理側の対象を固定し、同一操作で退避したディレクトリだけを削除する。"""
+        name = self._id(project_id)
+        op = str(uuid.UUID(operation_id))
+        tomb = f".cleanup-{name}-{op}"
+        identity = {"project_id": project_id, "operation_id": op}
+        if pins is not None and any(pins.get(k) != v for k, v in identity.items()):
+            raise StorageConflict("Cleanup target mismatch")
+        with self._root() as root:
+            root_pin = self._pin(root)
+            if pins is not None and pins["root"] != root_pin:
+                raise StorageConflict("Storage root changed")
+            if "projects" not in os.listdir(root):
+                if pins is not None and pins["projects"] is not None:
+                    raise StorageConflict("Storage directory disappeared")
+                return {**identity, "root": root_pin, "projects": None, "target": None}
+            with self._directory(root, "projects") as projects:
+                parent_pin = self._pin(projects)
+                entries = os.listdir(projects)
+                receipt = None
+                if pins is not None and pins["target"] is not None:
+                    bound = pins["target"]
+                    if (not isinstance(bound, list) or len(bound) != 3 or type(bound[0]) is not int
+                            or type(bound[1]) is not int or not isinstance(bound[2], str)
+                            or not bound[2].isascii() or not bound[2].isdecimal()):
+                        raise StorageConflict("Invalid project binding")
+                    receipt = tomb + "-empty-" + "-".join(map(str, bound))
+                    if receipt in entries and name in entries:
+                        raise StorageConflict("Project reappeared after cleanup")
+                if pins is not None and pins["projects"] != parent_pin:
+                    if pins["projects"] is None and pins["target"] is None and not {name, tomb}.intersection(entries):
+                        return pins
+                    raise StorageConflict("Storage directory changed")
+                target_pin = None
+                if name in entries:
+                    if tomb in entries:
+                        raise StorageConflict("Conflicting cleanup directories")
+                    with self._directory(projects, name) as target:
+                        target_pin = self._pin(target)
+                        if target_pin[2] != parent_pin[2]:
+                            raise StorageConflict("Project is a separate mount")
+                        if pins is not None and target_pin != pins["target"]:
+                            raise StorageConflict("Project identity changed")
+                        children = set(os.listdir(target))
+                        if not {".init.lock", "shared.git"} <= children <= {".init.lock", "shared.git", "workspaces"}:
+                            raise StorageConflict("Unexpected project assets")
+                        with self._lock(target, wait=False):
+                            self._cleanup_tree(target, parent_pin[2])
+                            if self._state(target, "shared.git", self._identity(project_id), True) != "ready":
+                                raise StorageConflict("Missing project identity")
+                            if "workspaces" in children:
+                                with self._directory(target, "workspaces") as workspaces:
+                                    for user in os.listdir(workspaces):
+                                        if (not user.isascii() or not user.isdecimal() or int(user) <= 0
+                                                or str(int(user)) != user or self._state(
+                                                    workspaces, user, self._identity(project_id, int(user)), False) != "ready"):
+                                            raise StorageConflict("Unverified project workspace")
+                            if pins is not None:
+                                if not os.path.samestat(os.fstat(target), os.stat(name, dir_fd=projects, follow_symlinks=False)):
+                                    raise StorageConflict("Project identity changed")
+                                self._publish(projects, name, tomb)
+                if pins is None:
+                    if tomb in entries:
+                        raise StorageConflict("Unbound cleanup directory")
+                    return {**identity, "root": root_pin, "projects": parent_pin, "target": target_pin}
+                if pins["target"] is None:
+                    if tomb in os.listdir(projects):
+                        raise StorageConflict("Unbound cleanup directory")
+                    return pins
+
+                # 空の完了マーカーは、管理下の親ディレクトリにだけ書く。対象が
+                # 他所に移動して見えなくなっただけでは、物理削除の証明にならない。
+                if tomb in os.listdir(projects):
+                    with self._directory(projects, tomb) as target:
+                        if self._pin(target) != pins["target"]:
+                            raise StorageConflict("Cleanup directory identity changed")
+                        children = set(os.listdir(target))
+                        if children - {"shared.git", "workspaces", ".init.lock"} or (receipt in entries and children):
+                            raise StorageConflict("Unexpected cleanup contents")
+                        if receipt not in entries:
+                            with self._lock(target, wait=False):
+                                self._cleanup_tree(target, parent_pin[2])
+                                self._cleanup_tree(target, parent_pin[2], remove=True)
+                                os.fsync(target)
+                                if os.listdir(target):
+                                    raise StorageConflict("Cleanup directory not empty")
+                                os.mkdir(receipt, 0o700, dir_fd=projects)
+                                os.fsync(projects)
+                    os.rmdir(tomb, dir_fd=projects)
+                    os.fsync(projects)
+                if receipt not in os.listdir(projects):
+                    raise StorageConflict("Missing cleanup evidence")
+                with self._directory(projects, receipt) as record:
+                    if self._pin(record)[2] != parent_pin[2] or os.listdir(record):
+                        raise StorageConflict("Invalid cleanup evidence")
+                if {name, tomb}.intersection(os.listdir(projects)):
+                    raise StorageConflict("Project deletion not confirmed")
+                return pins
+
 
 def get_project_storage():
     try:
