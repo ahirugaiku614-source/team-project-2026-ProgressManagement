@@ -326,6 +326,13 @@ def require_current_editor_password(db, workspace_id, generation):
     ).first()
     if pending:
         raise PublicError(403, 'EDITOR_PASSWORD_UPDATE_PENDING')
+    stopped = db.query(models.EditorPasswordRollout.operation_id).join(
+        models.EditorPasswordSlot, models.EditorPasswordSlot.id == models.EditorPasswordRollout.slot_id,
+    ).filter(models.EditorPasswordSlot.workspace_id == workspace_id,
+             models.EditorPasswordSlot.generation == generation,
+             models.EditorPasswordRollout.stopped_at.is_not(None)).first()
+    if stopped:
+        raise PublicError(403, 'EDITOR_CONNECTION_STOPPED')
 
 
 class ReviewInput(BaseModel):

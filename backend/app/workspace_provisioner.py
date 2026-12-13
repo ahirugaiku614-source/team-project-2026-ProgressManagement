@@ -197,7 +197,8 @@ class WorkspaceProvisioner:
             account = db.get(models.EditorPasswordAccount,spec.member_id,populate_existing=True)
             if (slot.state not in ('ASSIGNED','APPLIED') or account is None or account.version != slot.version):
                 raise TaskReviewError('EDITOR_PASSWORD_VERSION_CONFLICT')
-            return replace(spec, credential=PersonalCredential(slot.request_id, slot.version))
+            from app.editor_password_store import deployment_version
+            return replace(spec, credential=PersonalCredential(slot.request_id, deployment_version(db, slot)))
         op = db.query(models.WorkEnvironmentOperation).filter_by(member_id=spec.member_id,
             team_id=spec.team_id,project_id=spec.project_id,task_id=spec.task_id,
             result_basis_id=spec.basis_id,state='CONFIRMED').one_or_none()

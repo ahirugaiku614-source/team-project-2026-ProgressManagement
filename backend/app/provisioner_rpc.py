@@ -75,6 +75,28 @@ def validate_personal(value, *, provision):
             r'\$argon2id\$v=19\$m=32768,t=3,p=1\$[A-Za-z0-9+/]{22}\$[A-Za-z0-9+/]{43}', value['phc'])):
         reject()
 
+ROLLOUT_OPS = {"PASSWORD_INSPECT", "PASSWORD_APPLY", "PASSWORD_STATUS"}
+
+
+def validate_rollout(value, operation, deployed):
+    keys = {"operation_id", "container_id", "target_version"}
+    if operation != "PASSWORD_INSPECT":
+        keys.update(("files", "binding"))
+    if operation == "PASSWORD_APPLY":
+        keys.add("phc")
+    if not isinstance(value, dict) or set(value) != keys:
+        reject()
+    uuid_text(value["operation_id"])
+    for name in ("container_id", "files", "binding"):
+        if name in keys and (not isinstance(value[name], str) or not re.fullmatch("[0-9a-f]{64}", value[name])):
+            reject()
+    _positive_int(value["target_version"])
+    if value["target_version"] <= deployed["version"]:
+        reject()
+    if "phc" in keys:
+        validate_personal({**deployed, "phc": value["phc"]}, provision=True)
+
+
 MAX_FRAME = 64 * 1024
 REQUEST_DOMAIN = b'PROVISIONER_REQUEST_V1\0'
 RESPONSE_DOMAIN = b'PROVISIONER_RESPONSE_V1\0'
@@ -97,14 +119,18 @@ def validate_provision_request(request, now):
     if request.get('operation') == 'RECOVER':
         fields.add('request_id')
         uuid_text(request.get('request_id'))
+    if request.get("operation") in ROLLOUT_OPS:
+        fields.add("rollout")
+        validate_personal(request.get("editor_password"), provision=False)
+        validate_rollout(request.get("rollout"), request["operation"], request["editor_password"])
     if 'editor_password' in request:
-        if request.get('operation') not in ('PROVISION', 'LOOKUP', 'RECOVER'):
+        if request.get('operation') not in {'PROVISION', 'LOOKUP', 'RECOVER'} | ROLLOUT_OPS:
             reject()
         fields.add('editor_password')
         validate_personal(request['editor_password'], provision=request['operation'] == 'PROVISION')
     if set(request) != fields:
         reject()
-    if request['version'] != 1 or request['operation'] not in ('PROVISION', 'VERIFY', 'RETIRE', 'LOOKUP', 'RECOVER', 'PASSWORD_CAPABILITY'):
+    if request['version'] != 1 or request['operation'] not in {'PROVISION', 'VERIFY', 'RETIRE', 'LOOKUP', 'RECOVER', 'PASSWORD_CAPABILITY'} | ROLLOUT_OPS:
         reject()
     for name in ('workspace_id', 'basis_id', 'nonce'):
         uuid_text(request[name])
@@ -162,7 +188,9 @@ class ProvisionerRPCServer:
         if self.authorize(req) is not True:
             reject()
         op = req['operation']
-        if op == 'PASSWORD_CAPABILITY':
+        if op in ROLLOUT_OPS:
+            payload = self.executor.password_rollout(req)
+        elif op == 'PASSWORD_CAPABILITY':
             payload = {'supported': self.executor.supports_personal_password()}
         elif op == 'PROVISION':
             runtime = self.executor.provision(req)
@@ -209,7 +237,7 @@ class RemoteProvisionerDriver:
         self.issuer = ProvisionerAuthorizationIssuer(auth_key)
         self.clock = clock
 
-    def _call(self, operation, workspace_id, basis_id, member_id, team_id, project_id, task_id, source_generation, *, request_id=None, credential=None):
+    def _call(self, operation, workspace_id, basis_id, member_id, team_id, project_id, task_id, source_generation, *, request_id=None, credential=None, rollout=None):
         now = int(self.clock())
         nonce = str(uuid4())
         req = {
@@ -227,6 +255,8 @@ class RemoteProvisionerDriver:
             'nonce': nonce,
             'authorization': '',
         }
+        if rollout is not None:
+            req["rollout"] = rollout
         if request_id is not None:
             req['request_id'] = str(UUID(request_id))
         if credential is not None:
@@ -239,7 +269,7 @@ class RemoteProvisionerDriver:
         raw_frame = pack(req, self.keys.request_key, REQUEST_DOMAIN, MAX_FRAME)
         if isinstance(self.transport, UnixSocketTransport):
             max_to = getattr(self.transport, 'max_timeout', 10)
-            rpc_timeout = max_to if operation in ('PROVISION', 'RECOVER') else min(10, max_to)
+            rpc_timeout = max_to if operation in {'PROVISION', 'RECOVER'} | ROLLOUT_OPS else min(10, max_to)
             raw_reply = self.transport.exchange(
                 raw_frame, timeout=rpc_timeout, max_response=MAX_FRAME + 4,
                 distinguish_timeout=(operation == 'PROVISION'),
@@ -254,6 +284,17 @@ class RemoteProvisionerDriver:
             raise ProviderUnavailable('Provisioner response mismatch')
         if credential is not None and reply.get('editor_password') != credential.metadata():
             raise ProviderUnavailable('Credential binding mismatch')
+        return reply
+
+    def password_rollout(self, operation, spec, parameters):
+        if operation not in ROLLOUT_OPS:
+            reject()
+        reply = self._call(operation,spec.workspace_id,spec.basis_id,spec.member_id,
+                           spec.team_id,spec.project_id,spec.task_id,spec.source_generation,
+                           credential=spec.credential,rollout=parameters)
+        if (reply.get("operation_id") != parameters["operation_id"]
+                or reply.get("container_id") != parameters["container_id"]):
+            raise ProviderUnavailable("Rollout response mismatch")
         return reply
 
     def supports_personal_password(self, spec):

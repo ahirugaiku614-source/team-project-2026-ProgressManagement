@@ -133,6 +133,11 @@ class DockerRuntimeExecutor:
         self.readiness_client_settings=validate_internal_socket_path(settings.get('readiness_client_settings','/run/workspace-config/settings.json'))
         self.host_collector_app_root=validate_internal_socket_path(settings['host_collector_app_root']) if settings.get('host_collector_app_root') else None
 
+    @bounded_runtime(PROVISIONING_BUDGET_SECONDS, rpc_seconds=PROVISIONING_RPC_SECONDS)
+    def password_rollout(self, req):
+        from app.ready_password_runtime import handle
+        return handle(self,req)
+
     def _member_uid(self, member_id):
         default_uid = int(self.settings.get('default_member_uid', 2000 + int(member_id)))
         uid = self.member_uids.get(int(member_id), default_uid)
@@ -160,6 +165,11 @@ class DockerRuntimeExecutor:
     @bounded_runtime(8,rpc_seconds=10)
     def lookup(self,req):
         """失敗/切断後の読取り照会。起動・設定生成・ファイル変更は行わない。"""
+        return self._lookup_runtime(req)
+
+    @bounded_runtime(8)
+    def _lookup_runtime(self, req):
+        """実行中の管理操作の残り時間と、この照合自身の8秒上限の両方を守る。"""
         ws=str(UUID(req['workspace_id']))
         if not self.collector_image:return None
         names=[self._container_name(ws),self._collector_container_name(ws)]
@@ -195,7 +205,7 @@ class DockerRuntimeExecutor:
     def _private_network_permissions(host):
         return not host['GroupAdd'] and not host['PortBindings'] and not host['PublishAllPorts']
 
-    def _check_recovery_containers(self, req):
+    def _check_recovery_containers(self, req, *, stopped_editor_id=None):
         ws = req['workspace_id']
         editor = self.build_docker_run_args(req, skip_prepare=True)
         collector = self._collector_run_args(req)
@@ -223,7 +233,9 @@ class DockerRuntimeExecutor:
             nets = row['NetworkSettings']['Networks']
             cmd = args[args.index(ref) + 1:]
             entry = [option('--entrypoint')] if '--entrypoint' in args else image_config.get('Entrypoint')
-            if not (row['Name'] == '/' + name and row['State']['Running'] is True
+            stopped_target = (stopped_editor_id is not None and name == names[0] and row['Id'] == stopped_editor_id
+                              and row['State']['Status'] == 'exited')
+            if not (row['Name'] == '/' + name and (row['State']['Running'] is True or stopped_target)
                     and row['Image'] == image['Id'] and config['Image'] == ref
                     and config['User'] == option('--user') and config['Labels'].get('team.provisioning.binding') == self._binding(req)
                     and config['Entrypoint'] == entry and config['Cmd'] == cmd
