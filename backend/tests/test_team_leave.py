@@ -6,7 +6,7 @@ import os
 from pathlib import Path
 from threading import Barrier
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 from uuid import uuid4
 
 from fastapi.testclient import TestClient
@@ -154,6 +154,24 @@ class TeamLeaveTests(unittest.TestCase):
             self.assertTrue(db.get(models.Team, 2).deleting)
             self.assertEqual(db.query(models.TeamMember).filter_by(team_id=2).count(), 0)
             self.assertEqual(db.query(models.TeamLeaveOperation).count(), 1)
+
+    def test_last_leave_replay_after_physical_deletion(self):
+        from app.team_cleanup import process_cleanup
+
+        request = self.request(confirm=True)
+        first = self.call("leave", 2, team=2, body=request)
+        self.assertEqual(first.status_code, 200)
+        self.assertEqual(first.json(), {"team_id": 2, "deletion_pending": True})
+        storage = Mock()
+        storage.cleanup_project.return_value = {"fixture": True}
+        with Session(self.engine) as db:
+            for _ in range(4):
+                self.assertTrue(process_cleanup(db, storage=storage))
+            self.assertIsNone(db.get(models.Team, 2))
+            self.assertFalse(db.get(models.TeamLeaveOperation, request["operation_id"]).deletion_pending)
+        replay = self.call("leave", 2, team=2, body=request)
+        self.assertEqual((replay.status_code, replay.json()), (first.status_code, first.json()))
+        self.assertEqual(self.call("leave", 2, team=2, body=dict(request, confirm_delete=False)).status_code, 409)
 
     def race(self, first, second):
         if self.engine.dialect.name != "postgresql":

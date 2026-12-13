@@ -89,7 +89,9 @@ def operation_result(op, user_id, team_id, request):
     if (op.user_id, op.team_id, op.confirm_delete, op.successor_id) != (
             user_id, team_id, request.confirm_delete, request.successor_id):
         raise HTTPException(409, "Leave operation ID already used")
-    return {"team_id": team_id, "deletion_pending": op.deletion_pending}
+    # The response records whether this leave requested deletion. The worker
+    # independently advances deletion_pending when physical cleanup finishes.
+    return {"team_id": team_id, "deletion_pending": op.confirm_delete}
 
 
 @router.post("/{team_id}/leave")
@@ -130,4 +132,4 @@ def leave(team_id: int, request: LeaveRequest, claims=Depends(verify_firebase_to
     if is_last:
         team.deleting = True
     db.commit()
-    return {"team_id": team_id, "deletion_pending": is_last}
+    return operation_result(op, actor.id, team_id, request)
