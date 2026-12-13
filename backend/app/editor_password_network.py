@@ -61,7 +61,7 @@ class PasswordNetwork:
         required = {*roles,'probe_image','session_gateway_image','gateway_image',
                     'session_gateway_contract','gateway_contract'}
         if (not isinstance(cfg, dict) or not required.issubset(cfg)
-                or not set(cfg).issubset(required|{'max_networks'})
+                or not set(cfg).issubset(required|{'max_networks', 'management_network'})
                 or type(cfg.get('max_networks',8)) is not int or not 1<=cfg.get('max_networks',8)<=32
                 or not all(isinstance(cfg[k], str) and re.fullmatch('[0-9a-f]{64}', cfg[k])
                            for k in (*roles,'gateway_contract','session_gateway_contract'))
@@ -69,6 +69,11 @@ class PasswordNetwork:
                 or not all(isinstance(cfg[k],str) and re.fullmatch('sha256:[0-9a-f]{64}',cfg[k])
                            for k in ('probe_image','session_gateway_image','gateway_image'))):
             denied()
+        if 'management_network' in cfg:
+            name = cfg['management_network']
+            if (not isinstance(name, str) or not re.fullmatch(r'[a-zA-Z0-9][a-zA-Z0-9_.-]{0,127}', name)
+                    or name in ('none', 'host', 'bridge')):
+                denied()
         return cfg
 
     def participants(self):
@@ -95,11 +100,14 @@ class PasswordNetwork:
             denied()
         if not rows[2]['Config']['Labels'].get('team.provisioning.binding'):
             denied()
-        gateway_net=rows[0]['NetworkSettings']['Networks'].get(self.runtime.network)
-        session_net=rows[1]['NetworkSettings']['Networks'].get(self.runtime.network)
+        management_network = cfg.get('management_network', self.runtime.network)
+        gateway_net = rows[0]['NetworkSettings']['Networks'].get(management_network)
+        session_net = rows[1]['NetworkSettings']['Networks'].get(management_network)
         cmd=(rows[1]['Config'].get('Entrypoint') or [])+(rows[1]['Config'].get('Cmd') or [])
-        if (not gateway_net or not session_net or gateway_net['NetworkID']!=session_net['NetworkID']
-                or 'session-gateway' not in (session_net.get('Aliases') or [])
+        if (not gateway_net or not session_net or not gateway_net.get('NetworkID')
+                or gateway_net['NetworkID'] != session_net.get('NetworkID')
+                or not isinstance(session_net.get('Aliases'), list)
+                or 'session-gateway' not in session_net['Aliases']
                 or 'app.editor_socket_gateway' not in cmd or '--approved-isolated' not in cmd):
             denied()
         for row in rows[:2]:
@@ -116,7 +124,8 @@ class PasswordNetwork:
         if 'name=rootless' not in options:
             denied()
         session=json.loads(self.run(['inspect',cfg['session_gateway']]).stdout)[0]
-        expected=str(IPv4Address(session['NetworkSettings']['Networks'][self.runtime.network]['IPAddress']))
+        management_network = cfg.get('management_network', self.runtime.network)
+        expected = str(IPv4Address(session['NetworkSettings']['Networks'][management_network]['IPAddress']))
         dns="import socket,sys;sys.exit(0 if {r[4][0] for r in socket.getaddrinfo('session-gateway',8090,type=socket.SOCK_STREAM)}=={sys.argv[1]} else 2)"
         self.run(['run','--rm','--pull','never','--read-only','--cap-drop','ALL','--security-opt',
                   'no-new-privileges:true','--user','65534:65534','--pids-limit','12','--memory','48m',
