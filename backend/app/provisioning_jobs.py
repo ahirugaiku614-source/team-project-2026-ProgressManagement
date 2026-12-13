@@ -1,10 +1,10 @@
 """既存配備台帳を用いる永続ジョブ実行。HTTP/GETからDocker処理を実行しない。"""
 from contextlib import contextmanager
 import threading
-import logging
 import os
 from sqlalchemy import text
 from app import models
+from app.provisioning_runner import ProvisioningRunner
 from app.submissions import lock_target_readonly
 from app.provisioner_rpc import ProvisionedRuntime,validate_internal_upstream,validate_internal_socket_path,validate_container_name
 from app.submission_scope import TargetForbidden,TargetInvalid,TargetConflict
@@ -186,28 +186,3 @@ def process_one(provisioner,db,*,stop_requested=lambda:False, recovery=None):
             db.query(models.WorkWorkspaceProvisioning).filter_by(**identity,state='PROVISIONING',failure_code=IN_FLIGHT if queued else phase).update({'failure_code':UNKNOWN,'updated_at':provisioner.clock()},synchronize_session=False)
             db.commit()
             return False
-
-
-class ProvisioningRunner:
-    """threadは実行器だけ。要求の所有権・状態は既存DBに保持する。"""
-    def __init__(self,provisioner,session_factory):
-        self.provisioner=provisioner;self.session_factory=session_factory;self.stop=threading.Event()
-        self.thread=threading.Thread(target=self.run,name='durable-provisioning',daemon=True)
-    def run(self):
-        from app.team_cleanup import process_cleanup
-        while not self.stop.is_set():
-            try:
-                if self.provisioner is not None:
-                    with self.session_factory() as db:
-                        process_one(self.provisioner, db, stop_requested=self.stop.is_set)
-                if not self.stop.is_set():
-                    with self.session_factory() as db:
-                        process_cleanup(db, self.provisioner)
-            except Exception as error:
-                # 生例外・認証情報は出力せず、永続台帳を成功/失敗へ推測で書き換えない。
-                logging.getLogger(__name__).warning('配備ジョブの確認を保留しました (%s)',type(error).__name__)
-            self.stop.wait(1)
-    def start(self):self.thread.start()
-    def close(self):
-        self.stop.set();self.thread.join(timeout=1)
-        # 実行中のRPCを再送しない。process終了時もIN_FLIGHTを保持する。
