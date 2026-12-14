@@ -16,13 +16,36 @@ import os
 from pathlib import Path
 import sys
 import tempfile
+import subprocess
 import threading
 import time
 
 
 class ReadinessRegressionTests(unittest.TestCase):
+    def test_probe_timeout_reports_only_allowlisted_stage(self):
+        executor, request = self.fixture()
+        executor.collector_client_uid = 2000
+        executor.readiness_client_settings = '/fixture/settings.json'
+        executor._collector_spec = Mock(return_value=(
+            request['workspace_id'], 2001, None, None, None, None, {'target': {}}))
+        executor._run_command = Mock(side_effect=subprocess.TimeoutExpired(
+            'fixture', 5, stderr=b'collector-stage imports 0\ncollector-stage exchange 2100\nfixture-secret'))
+        with self.assertLogs('app.provisioner_runtime', level='WARNING') as events:
+            self.assertFalse(executor._collector_ready(request))
+        self.assertIn('stage=exchange elapsed_ms=2100', events.output[0])
+        self.assertNotIn('fixture-secret', events.output[0])
+        args = executor._run_command.call_args
+        self.assertEqual(args.kwargs['timeout'], 5)
+        script = args.args[0][args.args[0].index('-c') + 1]
+        compile(script, '<readiness>', 'exec')
+        self.assertLess(script.index('from sqlalchemy import text'),
+                        script.index('signal.setitimer'))
+
     def fixture(self):
         executor=object.__new__(DockerRuntimeExecutor)
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        executor.routes_file = Path(directory.name) / 'routes.json'
         executor.prefix='readiness-test';executor.collector_image='collector-fixed'
         executor.collector_root='/fixture';executor.rootless_helper_image=None
         executor.readiness_client_container='fixture-backend'
