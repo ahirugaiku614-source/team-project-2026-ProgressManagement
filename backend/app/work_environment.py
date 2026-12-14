@@ -474,7 +474,8 @@ class WorkEnvironment:
             raise ProviderUnavailable('Environment is not connected')
         if bool(previous) != bool(session_id):raise TaskReviewError('ENVIRONMENT_REQUEST_CONFLICT')
         if db.query(models.WorkEnvironmentOperation).filter_by(member_id=actor.id,
-                project_id=project, task_id=task, state='PROCESSING').first():
+                project_id=project, task_id=task).filter(
+                    models.WorkEnvironmentOperation.state.in_(('PRE_RPC', 'PROCESSING'))).first():
             raise TaskReviewError('ENVIRONMENT_OUTCOME_UNKNOWN')
         if previous is None and db.query(models.WorkBasis).filter_by(member_id=actor.id,
                 project_id=project, task_id=task, state='ACTIVE').first():
@@ -521,20 +522,54 @@ class WorkEnvironment:
                                     git.write_once(heads, 'main', (commit + '\n').encode())
         operation = models.WorkEnvironmentOperation(id=str(uuid4()), request_id=request_id,
             member_id=actor.id, team_id=team, project_id=project, task_id=task,
-            previous_basis_id=previous, editing_session_id=session_id, state='PROCESSING')
+            previous_basis_id=previous, editing_session_id=session_id,
+            state='PRE_RPC' if previous is None else 'PROCESSING')
         db.add(operation)
         try:db.commit()
         except IntegrityError:
             db.rollback()
             raise TaskReviewError('ENVIRONMENT_REQUEST_CONFLICT') from None
-        operation_id = operation.id
+        return self._complete_preparation(actor, operation, old)
+
+    def resume_initial_preparation(self, actor, team, project, task, request_id):
+        db = self.service.db
+        lock_target(db, actor, team, project, task)
+        operation = db.query(models.WorkEnvironmentOperation).filter_by(
+            member_id=actor.id, team_id=team, project_id=project, task_id=task,
+            request_id=request_id, previous_basis_id=None, editing_session_id=None,
+        ).with_for_update().first()
+        if operation is None:
+            raise TaskReviewError('ENVIRONMENT_REQUEST_CONFLICT')
+        if operation.state == 'CONFIRMED':
+            return self.operation_public(operation)
+        # 旧台帳の空欄は送信前の証拠にしない。
+        if operation.state != 'PRE_RPC' or operation.result_basis_id is not None or operation.base_commit is not None:
+            raise TaskReviewError('ENVIRONMENT_OUTCOME_UNKNOWN')
+        if (db.query(models.WorkBasis).filter_by(task_id=task).first()
+                or db.query(models.WorkWorkspaceProvisioning).filter_by(task_id=task).first()
+                or not self.status(actor, team, project, task)['prepare_enabled']):
+            raise TaskReviewError('ENVIRONMENT_REQUEST_CONFLICT')
+        # 通常準備と同じ Git → DB の順で取り直す。送信権は後段の条件付き更新で取得する。
+        db.commit()
+        return self._complete_preparation(actor, operation, None, restoring=True)
+
+    def _complete_preparation(self, actor, operation, old, *, restoring=False):
+        db = self.service.db
+        operation_id, request_id, state = operation.id, operation.request_id, operation.state
+        team, project, task = operation.team_id, operation.project_id, operation.task_id
+        if restoring:
+            state = 'PRE_RPC'
         try:
             def bind_initialization(basis_id,base):
                 # RPC前にrequest・基準・basis IDを永続結合する。応答を失っても
                 # 読取り照会で同じ受付を特定でき、別の初期化を推測で開始しない。
+                if restoring and (db.query(models.WorkBasis).filter_by(task_id=task).first()
+                                  or db.query(models.WorkWorkspaceProvisioning).filter_by(task_id=task).first()):
+                    raise TaskReviewError('ENVIRONMENT_REQUEST_CONFLICT')
                 changed=db.query(models.WorkEnvironmentOperation).filter_by(id=operation_id,
-                    state='PROCESSING',result_basis_id=None).update(
-                        {'result_basis_id':basis_id,'base_commit':base},synchronize_session=False)
+                    state=state,result_basis_id=None,base_commit=None).update(
+                        {'state':'PROCESSING','result_basis_id':basis_id,'base_commit':base},
+                        synchronize_session=False)
                 if changed!=1:raise ProviderUnavailable('Initialization admission changed')
                 db.commit()
             basis = self.service.start(actor, team, project, task,
@@ -574,6 +609,14 @@ class WorkEnvironment:
         target=lock_target(self.service.db,actor,row.team_id,row.project_id,row.task_id)
         if row.member_id!=actor.id:raise ProviderUnavailable('Environment lookup denied')
         result=self.operation_public(row)
+        if row.state in ('PRE_RPC', 'PROCESSING'):
+            # 未結合は管理DB側の段階を示す。初期化の未実行や再送の許可を意味しない。
+            if row.result_basis_id and row.base_commit:
+                result['initialization_binding'] = 'BOUND'
+            elif row.result_basis_id is None and row.base_commit is None:
+                result['initialization_binding'] = 'UNBOUND'
+            else:
+                result['initialization_binding'] = 'INCONSISTENT'
         inspect=getattr(self.service.workspaces,'lookup_operation',None)
         if inspect is not None and row.result_basis_id and row.base_commit:
             # 読取り照会だけを行う。証拠がCOMPLETEでもDB確認済みへ自動遷移しない。

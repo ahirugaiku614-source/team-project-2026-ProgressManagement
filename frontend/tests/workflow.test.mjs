@@ -210,8 +210,10 @@ test('処理中や照会対象の変更では準備を再要求しない',async(
   store.setItem('changes:v1:1:1:2:3:environment',JSON.stringify({request_id:REQUEST,previous_basis_id:BID}))
   let state='PROCESSING'
   const f=fixture({storage:store,override:c=>c.path.endsWith('/requests/'+REQUEST)
-    ?{state,outcome:'UNKNOWN',request_id:REQUEST}:undefined})
+    ?{state,outcome:state==='PROCESSING'?'RECORDED':'UNKNOWN',request_id:REQUEST}:undefined})
   await f.m.checkEnvironment();await f.m.retryEnvironment();assert.equal(posts(f).length,0)
+  assert.match(f.s.error,/記録済み/)
+  assert.ok(store.getItem('changes:v1:1:1:2:3:environment'))
   state='UNKNOWN';await f.m.checkEnvironment()
   store.setItem('changes:v1:1:1:2:3:environment',JSON.stringify({request_id:CID,previous_basis_id:BID}))
   await f.m.retryEnvironment();assert.equal(posts(f).length,0)

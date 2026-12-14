@@ -1,6 +1,7 @@
 """Phase 2 & Phase 4: 自動作業環境プロビジョナー・動的ルーティング・世代保持の検証。"""
 import sys
 import unittest
+from unittest.mock import patch
 from pathlib import Path
 from uuid import uuid4
 
@@ -74,6 +75,71 @@ class AutoWorkspaceProvisioningTests(unittest.TestCase):
         from app.task_review_api import get_review_sessions, get_work_environment
         self.main.app.dependency_overrides[get_work_environment] = lambda: self.runtime
         self.main.app.dependency_overrides[get_review_sessions] = lambda: self.sessions
+
+    def test_unbound_preparation_is_reported_without_restarting_it(self):
+        req_id = str(uuid4())
+        self.register()
+        self.db.add(models.WorkEnvironmentOperation(
+            id=str(uuid4()), request_id=req_id, member_id=self.member.id,
+            team_id=self.team.id, project_id=self.project.id, task_id=self.task.id,
+            state='PROCESSING',
+        ))
+        self.db.commit()
+        inspected = self.request('GET', '/environment/requests/' + req_id)
+        self.assertEqual(inspected.status_code, 200, inspected.text)
+        self.assertEqual(inspected.json()['initialization_binding'], 'UNBOUND')
+        self.assertEqual(inspected.json()['initialization_state'], 'UNKNOWN')
+        self.assertEqual(inspected.json()['state'], 'PROCESSING')
+        self.assertIsNone(inspected.json()['basis_id'])
+        self.assertEqual(self.driver.provisioned, [])
+        refused = self.request('POST', '/environment/requests/' + req_id + '/resume-initial')
+        self.assertEqual(refused.status_code, 409)
+        self.assertEqual(self.driver.provisioned, [])
+
+    def test_resume_pre_rpc_uses_original_request_once(self):
+        self.register()
+        req_id = str(uuid4())
+        operation = models.WorkEnvironmentOperation(
+            id=str(uuid4()), request_id=req_id, member_id=self.member.id,
+            team_id=self.team.id, project_id=self.project.id, task_id=self.task.id,
+            state='PRE_RPC',
+        )
+        self.db.add(operation)
+        self.db.commit()
+        url = '/environment/requests/' + req_id + '/resume-initial'
+        first = self.request('POST', url)
+        self.assertEqual(first.status_code, 200, first.text)
+        self.assertEqual(first.json()['state'], 'CONFIRMED')
+        self.assertEqual(first.json()['request_id'], req_id)
+        repeat = self.request('POST', url)
+        self.assertEqual(repeat.status_code, 200, repeat.text)
+        self.assertEqual(repeat.json()['basis_id'], first.json()['basis_id'])
+        self.assertEqual(len(self.driver.provisioned), 1)
+
+    def test_resume_loses_response_after_binding_and_refuses_second_dispatch(self):
+        self.register()
+        req_id, basis_id = str(uuid4()), str(uuid4())
+        operation = models.WorkEnvironmentOperation(
+            id=str(uuid4()), request_id=req_id, member_id=self.member.id,
+            team_id=self.team.id, project_id=self.project.id, task_id=self.task.id,
+            state='PRE_RPC',
+        )
+        self.db.add(operation)
+        self.db.commit()
+        url = '/environment/requests/' + req_id + '/resume-initial'
+
+        def lose_response(*args, initialization_request_id, before_initialize):
+            self.assertEqual(initialization_request_id, req_id)
+            before_initialize(basis_id, 'a' * 40)
+            raise ProviderUnavailable('synthetic timeout')
+
+        with patch.object(self.service, 'start', side_effect=lose_response) as start:
+            self.assertEqual(self.request('POST', url).status_code, 503)
+            self.assertEqual(self.request('POST', url).status_code, 409)
+            start.assert_called_once()
+        self.db.refresh(operation)
+        self.assertEqual((operation.state, operation.result_basis_id), ('PROCESSING', basis_id))
+        self.assertEqual(self.driver.provisioned, [])
 
     def test_prepare_auto_provisions_idempotently_and_hides_internal_endpoints(self):
         req_id = str(uuid4())
@@ -445,6 +511,12 @@ class AutoWorkspaceProvisioningTests(unittest.TestCase):
         self.assertFalse(r['auto_connect_ready'])
 
     def test_dynamic_targets_workspace_rpc_and_isolation(self):
+        self._resume_through_signed_initializer(lose_response=False)
+
+    def test_resume_signed_initializer_response_loss(self):
+        self._resume_through_signed_initializer(lose_response=True)
+
+    def _resume_through_signed_initializer(self, *, lose_response):
         import secrets
         from app.workspace_rpc import (
             WorkspaceRPCServer, WorkspaceAuthorizationVerifier, WorkspaceAuthorizationIssuer, RemoteWorkspaces
@@ -463,27 +535,39 @@ class AutoWorkspaceProvisioningTests(unittest.TestCase):
             def finish(self, basis_id, fp, proof=None): self.rows[basis_id] = {'fingerprint': fp, 'state': 'COMPLETE', 'proof': proof}
 
         class LocalRunner:
+            def __init__(self):
+                self.initializations = 0
+
             def run(self, job):
                 if job['action'] == 'INITIALIZE':
+                    self.initializations += 1
                     return {'proof': {'basis_id': job['basis_id'], 'target': job['target'],
                                       'base_commit': job['base_commit'], 'workspace_id': str(uuid4()), 'source_generation': 1}}
                 return {'verified': True, 'unchanged': True}
 
         class LocalTransport:
-            def __init__(self, srv): self.srv = srv
-            def exchange(self, frame, **_): return self.srv.handle(frame)
+            def __init__(self, srv):
+                self.srv = srv
+                self.drop = lose_response
 
+            def exchange(self, frame, **_):
+                response = self.srv.handle(frame)
+                if self.drop:
+                    self.drop = False
+                    raise ProviderUnavailable('synthetic response loss after signed completion')
+                return response
+
+        runner = LocalRunner()
         server = WorkspaceRPCServer(
             keys, base_target, '/managed', 2001, 2001, LocalJournal(),
             WorkspaceAuthorizationVerifier(auth_key, base_target, dynamic_targets=True),
-            runner=LocalRunner(), dynamic_targets=True,
+            runner=runner, dynamic_targets=True,
         )
         req_id = str(uuid4())
-        basis_id = str(uuid4())
         self.db.add(models.WorkEnvironmentOperation(
             id=str(uuid4()), request_id=req_id, member_id=self.member.id,
             team_id=self.team.id, project_id=self.project.id, task_id=self.task.id,
-            result_basis_id=basis_id, state='PROCESSING', base_commit='a' * 40,
+            state='PRE_RPC',
         ))
         self.db.commit()
         dyn_target = SubmissionTarget(self.team.id, self.project.id, self.task.id, self.member.id, 'assignments/task-1')
@@ -492,8 +576,21 @@ class AutoWorkspaceProvisioningTests(unittest.TestCase):
             member_id=self.member.id, project_id=0, dynamic_targets=True,
         )
         mapped = MappedWorkspaces({}, dynamic_adapter=lambda m, p: adapter if m == self.member.id else None)
-        proof = mapped.initialize_for_request(dyn_target, 'a' * 40, basis_id, {'assignments/task-1/README.md': ('100644', b'hi\n')}, req_id)
-        self.assertEqual(proof.target, dyn_target)
+        self.service.workspaces = mapped
+        status_url = '/environment/requests/' + req_id
+        resume_url = status_url + '/resume-initial'
+        first = self.request('POST', resume_url)
+        self.assertEqual(first.status_code, 503 if lose_response else 200, first.text)
+        status = self.request('GET', status_url)
+        self.assertEqual(status.status_code, 200, status.text)
+        self.assertEqual(status.json()['initialization_state'], 'COMPLETE')
+        self.assertEqual(status.json()['request_id'], req_id)
+        repeat = self.request('POST', resume_url)
+        self.assertEqual(repeat.status_code, 409 if lose_response else 200, repeat.text)
+        if not lose_response:
+            self.assertEqual(repeat.json()['basis_id'], first.json()['basis_id'])
+        self.assertEqual(runner.initializations, 1)
+        self.assertEqual(len(self.driver.provisioned), 0 if lose_response else 1)
         other_target = SubmissionTarget(self.team.id, self.project.id, self.task.id, self.member.id + 999, 'assignments/task-1')
         with self.assertRaises(ProviderUnavailable):
             mapped.initialize_for_request(other_target, 'a' * 40, str(uuid4()), {'assignments/task-1/README.md': ('100644', b'hi\n')}, str(uuid4()))
