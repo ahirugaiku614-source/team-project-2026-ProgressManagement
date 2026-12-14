@@ -167,6 +167,58 @@ class EnvironmentTests(unittest.TestCase):
         name='work_editor_'+b.workspace_id;headers={'Cookie':name+'='+r.cookies[name]}
         self.db.get(models.WorkEditingSession,sid).revoked_at=datetime.utcnow();self.db.commit()
         self.assertEqual(self.client.get('/api/editor-gateway/'+b.workspace_id,headers=headers).status_code,503)
+        authorized_request = {**headers, 'X-Editor-Auth-Request': '1'}
+        response = self.client.get('/api/editor-gateway/'+b.workspace_id, headers=authorized_request)
+        self.assertEqual(response.status_code, 401)
+        self.assertEqual(response.json()['detail']['code'], 'AUTHENTICATION_REQUIRED')
+        self.assertNotIn('set-cookie', response.headers)
+
+    def test_editor_access_rejects_revoked_or_expired_session_without_issuing_access(self):
+        basis = self.start()
+        path = f'/{basis.id}/editor-access'
+        for field in ('revoked_at', 'expires_at'):
+            with self.subTest(field=field):
+                sid = self.open_session(basis)
+                session = self.db.get(models.WorkEditingSession, sid)
+                setattr(session, field, datetime.utcnow() - timedelta(seconds=1))
+                self.db.commit()
+                count = self.db.query(models.WorkEditingSession).count()
+                response = self.request('POST', path, {'session_id': sid})
+                self.assertEqual(response.status_code, 401)
+                self.assertEqual(response.json()['detail']['code'], 'AUTHENTICATION_REQUIRED')
+                self.assertNotIn('set-cookie', response.headers)
+                self.assertEqual(self.db.query(models.WorkEditingSession).count(), count)
+                self.assertEqual(self.db.query(models.WorkEditorAccess).count(), 0)
+
+    def test_editor_access_and_session_creation_reject_unauthenticated_or_unassigned_user(self):
+        basis = self.start()
+        sid = self.open_session(basis)
+        for headers, expected in ((self.headers('invalid'), (401,)), ({}, (401, 403)),
+                                  (self.headers('owner'), (403,))):
+            with self.subTest(expected=expected):
+                for endpoint, body in (('editor-access', {'session_id': sid}), ('editing-sessions', {})):
+                    response = self.client.post(f'{self.url}/{basis.id}/{endpoint}', json=body, headers=headers)
+                    self.assertIn(response.status_code, expected)
+                    self.assertNotIn('set-cookie', response.headers)
+        self.assertEqual(self.db.query(models.WorkEditingSession).count(), 1)
+        self.assertEqual(self.db.query(models.WorkEditorAccess).count(), 0)
+
+    def test_editor_access_separates_editing_authorization_from_verifier_failure(self):
+        from app.submission_provider import EditorAuthorizationDenied
+
+        basis = self.start()
+        sid = self.open_session(basis)
+        for error, status, code in (
+            (EditorAuthorizationDenied('synthetic'), 403, 'REVIEW_FORBIDDEN'),
+            (ProviderUnavailable('synthetic'), 503, 'REVIEW_SERVICE_UNAVAILABLE'),
+        ):
+            with self.subTest(status=status), patch.object(self.trusted_sessions, 'verify', side_effect=error):
+                response = self.request('POST', f'/{basis.id}/editor-access', {'session_id': sid})
+                self.assertEqual(response.status_code, status)
+                self.assertEqual(response.json()['detail']['code'], code)
+                self.assertNotIn('set-cookie', response.headers)
+        self.assertEqual(self.db.query(models.WorkEditingSession).count(), 1)
+        self.assertEqual(self.db.query(models.WorkEditorAccess).count(), 0)
 
     def test_default_runtime_rejects_prepare_and_access(self):
         from app.task_review import TaskReviewService

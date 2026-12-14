@@ -8,7 +8,16 @@ export const reviewLabel = row => row.integration?.status === 'COMPLETED' ? '統
   : row.integration?.status === 'PREPARED' || row.integrationUnknown ? '確認が必要'
     : ({ PENDING: 'レビュー待ち', APPROVED: '承認済み', CHANGES_REQUESTED: '修正が必要' }[row.review_decision] || '状態未取得')
 
+const availabilityLabels = {
+  SUSPENDING: '休止処理中',
+  SUSPENDED: '休止中',
+  RESUMING: '再開処理中',
+}
+
+export const editorUnavailable = s => Boolean(s.environment?.editor_availability)
+
 export function provisioningStatusLabel(s) {
+  if (editorUnavailable(s)) return availabilityLabels[s.environment.editor_availability] || '接続状態を確認中'
   if (s.environment?.provisioning_reason === 'PROVISIONING_RESULT_UNKNOWN') return '結果を確認中'
   if ((s.busy && ['ENVIRONMENT', 'PROVISION'].includes(s.operation))
       || s.environment?.provisioning_state === 'PROVISIONING') return '準備中'
@@ -165,7 +174,7 @@ export function createWorkflow({ request, state = initialState(), storage = null
         stopEditorLease(); managedSession = null; managedSessionExpires = 0; s.sessionConnected = !!sessionSource
         s.preview = null; s.editorUrl = null; s.result = null; s.environmentRetry = null
       }
-      s.basis = current.basis; s.environment = environment; restore()
+      s.basis = current.basis; setEnvironment(environment); restore()
     } catch (error) { if (e === epoch && work === workEpoch) { s.error = explain(error); s.preview = null; s.basis = null; s.environment = null } }
     finally { if (e === epoch && work === workEpoch) s.loading = false }
   }
@@ -192,16 +201,26 @@ export function createWorkflow({ request, state = initialState(), storage = null
     })
   }
   function invalidatePreview() { s.preview = null }
+  function setEnvironment(environment) {
+    s.environment = environment
+    if (editorUnavailable(s)) {
+      stopEditorLease()
+      managedSession = null
+      managedSessionExpires = null
+      s.sessionConnected = false
+      s.editorUrl = null
+    }
+  }
   async function refreshEnvironment() {
     if (!s.taskId) return
     const e = epoch
     try {
       const environment = await get(taskPath() + '/work-bases/environment')
-      if (e === epoch) s.environment = environment
+      if (e === epoch) setEnvironment(environment)
     } catch (error) { if (e === epoch) s.error = explain(error) }
   }
   async function connectSession() {
-    if (!active()) return
+    if (!active() || editorUnavailable(s)) return
     const path = workPath()
     await mutate('SESSION', async e => {
       const result = await request(path + '/editing-sessions', { method: 'POST', body: {} })
@@ -213,7 +232,7 @@ export function createWorkflow({ request, state = initialState(), storage = null
     })
   }
   async function startEditorAccess(e) {
-    if (!active() || !managedSession) return
+    if (!active() || !managedSession || editorUnavailable(s)) return
     stopEditorLease(); s.editorUrl = null
     const version = editorLeaseVersion, session = managedSession, basis = s.basis.id
     const workspace = s.basis.workspace_id, path = workPath() + '/editor-access'
@@ -244,6 +263,7 @@ export function createWorkflow({ request, state = initialState(), storage = null
     return current()
   }
   async function openEditor() {
+    if (editorUnavailable(s)) return
     if (!active() || !managedSession) return
     await mutate('EDITOR_ACCESS', async e => {
       if (await startEditorAccess(e)) {
@@ -252,6 +272,7 @@ export function createWorkflow({ request, state = initialState(), storage = null
     })
   }
   async function ensureEditorConnection() {
+    if (editorUnavailable(s)) return
     // エディターボタン経由の遷移時に、対象タスクの自動配備・自動接続だけを行う。
     // 失敗時や保留中の台帳がある場合は無限再試行しない。
     if (!s.taskId || !s.projectId || !s.membership || s.loading || s.busy || s.journal?.pending) return
@@ -289,7 +310,8 @@ export function createWorkflow({ request, state = initialState(), storage = null
     else s.error = '配備状態を確認できません。コード共有とレビューで準備結果を確認してください。'
   }
   async function autoConnectEditor(e) {
-    if (sessionSource || !active() || s.journal?.pending || s.environment?.auto_connect_ready !== true) return false
+    if (sessionSource || !active() || editorUnavailable(s) || s.journal?.pending
+        || s.environment?.auto_connect_ready !== true) return false
     if (!managedSession) {
       const result = await request(workPath() + '/editing-sessions', { method: 'POST', body: {} })
       if (e !== epoch) return false
@@ -356,6 +378,7 @@ export function createWorkflow({ request, state = initialState(), storage = null
         : '新しい作業環境を準備しました。以前の環境は上書きしていません。'
   }
   async function reprovisionEnvironment() {
+    if (editorUnavailable(s)) return
     if (!active() || !s.environment?.provisioning_enabled) return
     await mutate('PROVISION', async e => {
       await request(workPath() + '/provision', { method: 'POST', body: {} })
@@ -376,6 +399,7 @@ export function createWorkflow({ request, state = initialState(), storage = null
     })
   }
   async function prepareEnvironment(latest = false) {
+    if (editorUnavailable(s)) return
     if (!s.taskId || (latest && (!active() || !s.sessionConnected)) || (!latest && s.basis?.state === 'ACTIVE')) return
     if (latest && !requireCurrentSession()) return
     const k = key() + ':environment'

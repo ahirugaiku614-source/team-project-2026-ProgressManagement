@@ -653,6 +653,25 @@ class WorkWorkspaceProvisioning(Base):
     retired_at = Column(DateTime, nullable=True)
 
 
+class WorkEditorAvailability(Base):
+    __tablename__ = 'work_editor_availability'
+    __table_args__ = (
+        CheckConstraint("state IN ('SUSPENDING','SUSPENDED','RESUMING','RESUMED')",
+                        name='ck_work_editor_availability_state'),
+        Index('ix_work_editor_availability_workspace', 'workspace_id', 'state'),
+        {'info': {'requires_explicit_migration': True}},
+    )
+    operation_id = Column(String(36), primary_key=True)
+    workspace_id = Column(String(36), ForeignKey('work_workspace_provisionings.workspace_id', ondelete='CASCADE'),
+                          nullable=False)
+    basis_id = Column(String(36), nullable=False)
+    generation = Column(Integer, nullable=False)
+    request_id = Column(String(36), nullable=False)
+    container_id = Column(String(64), nullable=False)
+    files = Column(String(64), nullable=False)
+    state = Column(String(16), nullable=False)
+
+
 class WorkCollectionDiagnostic(Base):
     """収集失敗の固定コードだけを保持する。内部例外の文字列は保存しない。"""
     __tablename__ = 'work_collection_diagnostics'

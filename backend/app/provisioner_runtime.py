@@ -137,6 +137,8 @@ class DockerRuntimeExecutor:
     @bounded_runtime(PROVISIONING_BUDGET_SECONDS, rpc_seconds=PROVISIONING_RPC_SECONDS)
     def password_rollout(self, req):
         self._guard_cleanup(req)
+        if req["operation"] != "PASSWORD_STATUS":
+            self._guard_editor_availability(req)
         from app.ready_password_runtime import handle
         return handle(self,req)
 
@@ -262,6 +264,7 @@ class DockerRuntimeExecutor:
     @bounded_runtime(PROVISIONING_BUDGET_SECONDS, rpc_seconds=PROVISIONING_RPC_SECONDS)
     def recover(self, req):
         self._guard_cleanup(req)
+        self._guard_editor_availability(req)
         self.require_readiness_configuration()
         ws = str(UUID(req['workspace_id']))
         runtime = ProvisionedRuntime(
@@ -954,6 +957,7 @@ fd=os.open('.',os.O_RDONLY|os.O_DIRECTORY);os.fsync(fd);os.close(fd)"""
     @bounded_runtime(PROVISIONING_BUDGET_SECONDS,rpc_seconds=PROVISIONING_RPC_SECONDS)
     def provision(self, req):
         self._guard_cleanup(req)
+        self._guard_editor_availability(req)
         self.require_readiness_configuration()
         ws = str(UUID(req['workspace_id']))
         container = self._container_name(ws)
@@ -1062,15 +1066,26 @@ fd=os.open('.',os.O_RDONLY|os.O_DIRECTORY);os.fsync(fd);os.close(fd)"""
     @bounded_runtime(PROVISIONING_BUDGET_SECONDS, rpc_seconds=PROVISIONING_RPC_SECONDS)
     def team_cleanup(self, req):
         from app.team_cleanup_runtime import cleanup
+        self._guard_editor_availability(req)
         return cleanup(self, req)
 
     def _guard_cleanup(self, req):
         if os.path.lexists(self.routes_file.parent / 'team-cleanups' / (str(UUID(req['workspace_id'])) + '.json')):
             raise ProviderUnavailable('Workspace cleanup has claimed this workspace')
 
+    def _guard_editor_availability(self, req):
+        from app.editor_availability_runtime import require_open
+        require_open(self, req)
+
+    @bounded_runtime(20,rpc_seconds=PROVISIONING_RPC_SECONDS)
+    def change_editor_availability(self, req):
+        from app.editor_availability_runtime import from_rpc
+        return from_rpc(self, req)
+
     @bounded_runtime(8,rpc_seconds=10)
     def retire(self, req):
         self._guard_cleanup(req)
+        self._guard_editor_availability(req)
         ws = str(UUID(req['workspace_id']))
         container = self._container_name(ws)
         self._run_docker(['stop', '--time', '5', container], check=False)

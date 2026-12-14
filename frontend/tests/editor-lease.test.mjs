@@ -1,7 +1,7 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
 import {createWorkflow, initialState} from '../src/code-sharing/workflow.mjs'
-import {ApiError} from '../src/code-sharing/api.mjs'
+import {createApi} from '../src/code-sharing/api.mjs'
 
 // 時刻とタイマーだけを制御し、製品の接続・更新・失敗処理を実行する。
 // Cookie値をJavaScriptで読み取る実装や、認証を省略するfixtureは追加しない。
@@ -18,7 +18,10 @@ function fixture() {
     if(path.endsWith('/editing-sessions')) return {session_id:session,expires_at:new Date(clock+600000).toISOString()}
     if(path.endsWith('/editor-access')) {
       if(wait)await wait
-      if(failure)throw failure
+      if(failure) return createApi({
+        getToken: async () => 'synthetic-token',
+        fetchImpl: async () => new Response(JSON.stringify({detail:{code:failure.code}}), {status:failure.status}),
+      })(path, options)
       return reply ?? {url:'/code-server/'+workspace+'/',expires_at:new Date(clock+60000).toISOString()}
     }
     throw new Error('未定義の合成API')
@@ -45,12 +48,21 @@ test('接続後は60秒未満で同じ認証セッションの権限を再検査
   assert.ok(!f.calls.some(c=>/collections|submission-permits|change-request/.test(c.path)))
   f.model.dispose()
 })
-for(const [name,error] of [['権限失効',new ApiError(403,'REVIEW_FORBIDDEN')],['ログイン失効',new ApiError(401,'SYNTHETIC_AUTH_REQUIRED')],['通信不能',new ApiError(503,'SERVICE_UNAVAILABLE')]]) {
+for(const [name,status,code,message] of [
+  ['権限失効',403,'REVIEW_FORBIDDEN','担当・チーム所属・操作権限を確認してください。'],
+  ['ログイン失効',401,'AUTHENTICATION_REQUIRED','ログインし直してください。'],
+  ['サービス障害',503,'REVIEW_SERVICE_UNAVAILABLE','変更管理の検証基盤が未接続、または利用できません。'],
+]) {
   test(name+'では接続案内を停止し自動再試行しない',async()=>{
-    const f=fixture();await f.model.connectSession();await f.model.openEditor();f.fail(error)
+    const f=fixture();await f.model.connectSession();f.fail({status,code})
+    await f.model.openEditor()
+    assert.equal(f.state.error,message)
+    assert.equal(f.state.editorUrl,null);assert.equal(f.timers.size,0)
+    f.fail(null);await f.model.openEditor();f.fail({status,code})
     await f.tick()
     assert.equal(f.timers.size,0);assert.equal(f.state.editorUrl,null)
-    assert.equal(f.state.sessionConnected,false);assert.ok(f.state.error)
+    assert.equal(f.state.sessionConnected,false);assert.ok(f.state.error.startsWith(message))
+    assert.equal(f.calls.filter(c=>c.path.endsWith('/editing-sessions')).length,1)
   })
 }
 test('破棄・タスク切替後は古い接続を更新しない',async()=>{
