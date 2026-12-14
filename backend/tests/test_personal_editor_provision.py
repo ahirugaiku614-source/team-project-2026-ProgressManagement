@@ -199,6 +199,11 @@ class PersonalNetworkTests(unittest.TestCase):
         sent=executor.provision.call_args.args[0]['editor_password']
         self.assertEqual(sent,{**personal.metadata(),'phc':personal.phc})
         self.assertEqual(executor.lookup.call_args.args[0]['editor_password'],personal.metadata())
+        driver.recover(spec, personal.request_id)
+        self.assertEqual(executor.recover.call_args.args[0]['editor_password'], sent)
+        with self.assertRaises(ProviderUnavailable):
+            driver.recover(spec, str(uuid4()))
+        self.assertEqual(executor.recover.call_count, 1)
         for reply in replies:
             self.assertEqual(reply['editor_password'],personal.metadata())
             self.assertNotIn(personal.phc,str(reply))

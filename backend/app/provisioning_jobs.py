@@ -114,7 +114,8 @@ def process_one(provisioner,db,*,stop_requested=lambda:False, recovery=None):
             if phase == PASSWORD_QUEUED and not os.environ.get('EDITOR_PASSWORD_KEY_FILE'):
                 raise TaskReviewError('EDITOR_PASSWORD_UNAVAILABLE')
             if phase == PASSWORD_QUEUED or (not queued and (os.environ.get('EDITOR_PASSWORD_KEY_FILE') or enrolled(db,row.member_id))):
-                spec=provisioner.password_spec(db,spec,allocate_new=phase==PASSWORD_QUEUED)
+                spec=provisioner.password_spec(db,spec,allocate_new=phase==PASSWORD_QUEUED,
+                                               recovery_request=request_id if recovery is not None else None)
         except TaskReviewError as exc:
             db.rollback()
             if queued:
