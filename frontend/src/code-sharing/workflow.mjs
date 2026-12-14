@@ -400,6 +400,19 @@ export function createWorkflow({ request, state = initialState(), storage = null
       } else if (result.state === 'UNKNOWN' && result.outcome === 'UNKNOWN'
           && result.request_id === record.request_id
           && (record.previous_basis_id === null || uuid(record.previous_basis_id))) {
+        if (record.previous_basis_id === null) {
+          await refreshWork()
+          if (e !== epoch) return
+          const pending = read(key() + ':environment')
+          if (pending?.request_id !== record.request_id || pending.previous_basis_id !== null) return
+          if (active() && s.environment?.provisioning_state === 'READY'
+              && s.environment?.auto_connect_ready === true && uuid(s.basis.workspace_id)
+              && s.environment.editor_path === '/code-server/' + s.basis.workspace_id + '/') {
+            s.error = ''
+            s.message = '準備要求の結果は未確定です。確認済みの既存Editorには「編集セッションを確認」から接続できます。'
+            return
+          }
+        }
         s.environmentRetry = record
         s.error = '準備結果は未確定です。記録なしは未実行の証明になりません。同じIDでの再実行は明示操作が必要です。'
       } else s.error = '準備結果は未確定です。記録なしは未実行の証明になりません。管理者に確認してください。'

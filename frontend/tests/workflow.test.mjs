@@ -183,6 +183,28 @@ test('結果不明を照会後、明示操作だけが同じIDと旧基準で再
   assert.equal(f.storage.getItem('changes:v1:1:1:2:3:environment'),null)
 })
 
+test('未確定の準備要求を保持し初回かつ同一workspaceの場合だけ既存Editorを案内する',async()=>{
+  for (const [previous, route, available] of [
+    [null, BID, true], [null, CID, false], [BID, BID, false],
+  ]) {
+  const storage=memory(), key='changes:v1:1:1:2:3:environment'
+  const pending={request_id:REQUEST,previous_basis_id:previous}
+  storage.setItem(key,JSON.stringify(pending))
+  const f=fixture({storage,override:c=>{
+    if(c.path.endsWith('/requests/'+REQUEST))return {state:'UNKNOWN',outcome:'UNKNOWN',request_id:REQUEST}
+    if(c.path.endsWith('/work-bases/current'))return {basis:{id:BID,state:'ACTIVE',workspace_id:BID}}
+    if(c.path.endsWith('/environment'))return {
+      provisioning_state:'READY',auto_connect_ready:true,editor_path:'/code-server/'+route+'/',
+    }
+  }})
+  await f.m.checkEnvironment()
+  assert.equal(/編集セッションを確認/.test(f.s.message),available)
+  if (available) assert.equal(f.s.environmentRetry,null)
+  assert.deepEqual(JSON.parse(storage.getItem(key)),pending)
+  assert.equal(posts(f).length,0)
+  }
+})
+
 test('処理中や照会対象の変更では準備を再要求しない',async()=>{
   const store=memory()
   store.setItem('changes:v1:1:1:2:3:environment',JSON.stringify({request_id:REQUEST,previous_basis_id:BID}))
