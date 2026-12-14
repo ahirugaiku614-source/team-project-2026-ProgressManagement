@@ -147,7 +147,12 @@ def validate_provision_request(request, now):
         if request.get('operation') not in {'PROVISION', 'LOOKUP', 'RECOVER'} | ROLLOUT_OPS | CLEANUP_OPS:
             reject()
         fields.add('editor_password')
-        validate_personal(request['editor_password'], provision=request['operation'] == 'PROVISION')
+        personal = request['editor_password']
+        carries_hash = request['operation'] == 'PROVISION' or (
+            request['operation'] == 'RECOVER' and isinstance(personal, dict) and 'phc' in personal)
+        validate_personal(personal, provision=carries_hash)
+        if request['operation'] == 'RECOVER' and personal['request_id'] != request['request_id']:
+            reject()
     if set(request) != fields:
         reject()
     if request['version'] != 1 or request['operation'] not in {'PROVISION', 'VERIFY', 'RETIRE', 'LOOKUP', 'RECOVER', 'PASSWORD_CAPABILITY'} | ROLLOUT_OPS | CLEANUP_OPS:
@@ -287,9 +292,10 @@ class RemoteProvisionerDriver:
             req['request_id'] = str(UUID(request_id))
         if credential is not None:
             req['editor_password'] = credential.metadata()
-            if operation == 'PROVISION':
+            carries_hash = operation == 'PROVISION' or (operation == 'RECOVER' and credential.phc is not None)
+            if carries_hash:
                 req['editor_password']['phc'] = credential.phc
-            validate_personal(req['editor_password'], provision=operation == 'PROVISION')
+            validate_personal(req['editor_password'], provision=carries_hash)
         req['authorization'] = self.issuer.issue(req)
         from app.submission_uds import UnixSocketTransport
         raw_frame = pack(req, self.keys.request_key, REQUEST_DOMAIN, MAX_FRAME)

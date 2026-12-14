@@ -187,17 +187,26 @@ class WorkspaceProvisioner:
         db.commit()
         self._sync_routes(db, row.workspace_id, ws_upstream)
 
-    def password_spec(self, db, spec, *, allocate_new):
+    def password_spec(self, db, spec, *, allocate_new, recovery_request=None):
         """Only QUEUED requests may consume a hash. LOOKUP carries public binding only."""
         slot = db.query(models.EditorPasswordSlot).filter_by(user_id=spec.member_id,
             workspace_id=spec.workspace_id,generation=spec.source_generation).one_or_none()
         if not allocate_new:
             if slot is None:
+                if recovery_request is not None and enrolled(db, spec.member_id):
+                    raise TaskReviewError('EDITOR_PASSWORD_TARGET_MISMATCH')
                 return spec
             account = db.get(models.EditorPasswordAccount,spec.member_id,populate_existing=True)
             if (slot.state not in ('ASSIGNED','APPLIED') or account is None or account.version != slot.version):
                 raise TaskReviewError('EDITOR_PASSWORD_VERSION_CONFLICT')
             from app.editor_password_store import deployment_version
+            if recovery_request is not None:
+                from app.editor_password_store import EditorPasswordError, assigned_recovery_hash
+                try:
+                    phc = assigned_recovery_hash(db, slot, recovery_request)
+                except EditorPasswordError as exc:
+                    raise TaskReviewError(exc.code) from None
+                return replace(spec, credential=PersonalCredential(slot.request_id, slot.version, phc))
             return replace(spec, credential=PersonalCredential(slot.request_id, deployment_version(db, slot)))
         op = db.query(models.WorkEnvironmentOperation).filter_by(member_id=spec.member_id,
             team_id=spec.team_id,project_id=spec.project_id,task_id=spec.task_id,

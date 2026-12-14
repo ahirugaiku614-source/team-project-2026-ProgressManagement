@@ -254,6 +254,10 @@ class DockerRuntimeExecutor:
                     and host['PidsLimit'] == int(option('--pids-limit'))
                     and host['Memory'] == int(option('--memory')[:-1]) * 1024**2):
                 raise ProviderUnavailable('Recovery container mismatch')
+        ids = tuple(row['Id'] for row in rows)
+        if len(set(ids)) != 2 or any(not re.fullmatch(r'[0-9a-f]{64}', cid) for cid in ids):
+            raise ProviderUnavailable('Recovery container ID mismatch')
+        return ids
 
     @bounded_runtime(PROVISIONING_BUDGET_SECONDS, rpc_seconds=PROVISIONING_RPC_SECONDS)
     def recover(self, req):
@@ -264,15 +268,15 @@ class DockerRuntimeExecutor:
             f'ws://{self._request_alias(req)}:8080',
             str(PurePosixPath(self.backend_collector_sockets_root) / ws / 'socket' / 'collect.sock'),
             self._container_name(ws))
-        self._check_recovery_containers(req)
+        ids = self._check_recovery_containers(req)
         proof = self.routes_file.parent / 'provisioning-receipts' / (ws + '.json')
         if os.path.lexists(proof):
             if self.lookup(req) != runtime:
                 raise ProviderUnavailable('Existing receipt mismatch')
             return
         if 'editor_password' in req:
-            # 旧版と異なり、routeや起動済みコンテナだけでは専用ハッシュの反映を証明できない。
-            raise ProviderUnavailable('Missing personal credential activation evidence')
+            self._recover_personal(req, runtime, ids)
+            return
         routes = json.loads(self.routes_file.read_text())
         if routes.get(ws) != runtime.editor_upstream:
             raise ProviderUnavailable('Registered recovery route mismatch')
@@ -282,6 +286,67 @@ class DockerRuntimeExecutor:
         self._await_readiness(req, runtime)
         if json.loads(self.routes_file.read_text()) != routes:
             raise ProviderUnavailable('Recovery routes changed')
+        self._remaining()
+        self._publish_receipt(req, runtime)
+
+    def _recover_personal(self, req, runtime, ids):
+        from app.provisioner_rpc import validate_personal
+        from app.ready_password_runtime import COOKIE
+
+        credential = req['editor_password']
+        validate_personal(credential, provision=True)
+        if credential['request_id'] != req['request_id']:
+            raise ProviderUnavailable('Personal recovery request mismatch')
+
+        network = PasswordNetwork(self)
+        pins = network.pins()
+        topology = network.measure(req, ready=True)
+        if topology[0] != ids[0]:
+            raise ProviderUnavailable('Personal recovery Editor ID mismatch')
+
+        def verify_password():
+            source = self.host_runtime_root / req['workspace_id'] / 'editor-config'
+            script = """import hmac,os,stat,sys
+with os.fdopen(os.open('/data/config.yaml',os.O_RDONLY|os.O_NOFOLLOW|os.O_NONBLOCK),'rb') as f:
+ st=os.fstat(f.fileno())
+ if not stat.S_ISREG(st.st_mode) or st.st_nlink!=1 or st.st_uid!=os.getuid() or st.st_mode&0o077:
+  sys.exit(1)
+ sys.exit(0 if hmac.compare_digest(f.read(4097),sys.stdin.buffer.read(4097)) else 1)
+"""
+            uid = self._member_uid(req['member_id'])
+            base = ['docker', 'run', '--rm', '-i', '--log-driver', 'none', '--pull', 'never',
+                    '--read-only', '--cap-drop', 'ALL', '--security-opt', 'no-new-privileges:true',
+                    '--pids-limit', '16', '--memory', '64m', '--user', f'{uid}:{uid}']
+            python = ['--entrypoint', 'python', pins['probe_image'], '-IBc']
+            config = self._run_command(
+                base + ['--network', 'none', '--mount', f'type=bind,src={source},dst=/data,readonly']
+                + python + [script], input=self._personal_config(credential['phc']),
+                capture_output=True, text=True, timeout=5)
+            if config.returncode != 0:
+                raise ProviderUnavailable('Personal recovery configuration mismatch')
+            live = self._run_command(
+                base + ['--network', 'container:' + pins['gateway']] + python
+                + [COOKIE, topology[2], self._request_alias(req)],
+                input=json.dumps([credential['phc']] * 2),
+                capture_output=True, text=True, timeout=6)
+            if live.returncode != 0 or live.stdout.strip() != '[true, true]':
+                raise ProviderUnavailable('Personal recovery credential not accepted')
+
+        verify_password()
+        self._await_readiness(req, runtime)
+        routes = json.loads(self.routes_file.read_text())
+        ws = req['workspace_id']
+        if routes.get(ws) not in (None, runtime.editor_upstream):
+            raise ProviderUnavailable('Personal recovery route mismatch')
+        if self._check_recovery_containers(req) != ids or network.topology(req) != topology:
+            raise ProviderUnavailable('Personal recovery identity changed')
+        self._write_routes_and_reload({ws: runtime.editor_upstream}, expected=routes)
+        self._confirm_gateway({**routes, ws: runtime.editor_upstream})
+        self._await_readiness(req, runtime)
+        verify_password()
+        if (self._check_recovery_containers(req) != ids or network.topology(req) != topology
+                or json.loads(self.routes_file.read_text()) != {**routes, ws: runtime.editor_upstream}):
+            raise ProviderUnavailable('Personal recovery evidence changed')
         self._remaining()
         self._publish_receipt(req, runtime)
 
@@ -582,12 +647,16 @@ print('READY',end='')
         pw = secrets.token_urlsafe(32)
         return f'bind-addr: 0.0.0.0:8080\nauth: password\npassword: {pw}\ncert: false\ndisable-telemetry: true\ndisable-update-check: true\n'
 
+    @staticmethod
+    def _personal_config(phc):
+        return ('bind-addr: 0.0.0.0:8080\nauth: password\nhashed-password: '
+                + phc + '\ncert: false\ndisable-telemetry: true\ndisable-update-check: true\n')
+
     def _activate_new_password(self, req):
         from app.provisioner_rpc import validate_personal
         credential = req['editor_password']
         validate_personal(credential, provision=True)
-        cfg = ('bind-addr: 0.0.0.0:8080\nauth: password\nhashed-password: '
-               + credential['phc'] + '\ncert: false\ndisable-telemetry: true\ndisable-update-check: true\n')
+        cfg = self._personal_config(credential['phc'])
         ws = str(UUID(req['workspace_id']))
         uid = self._member_uid(req['member_id'])
         script = """import os,sys

@@ -154,6 +154,18 @@ def allocate(db, user_id, workspace, generation, request_id, key):
     return slot.version, value
 
 
+def assigned_recovery_hash(db, slot, request_id):
+    if (slot.request_id != request_id or slot.state != 'ASSIGNED'
+            or deployment_version(db, slot) != slot.version):
+        raise EditorPasswordError('EDITOR_PASSWORD_TARGET_MISMATCH')
+    key_file = os.environ.get('EDITOR_PASSWORD_KEY_FILE')
+    if not key_file:
+        raise EditorPasswordError('EDITOR_PASSWORD_UNAVAILABLE')
+    aad = _aad('assigned', slot.user_id, slot.version, slot.id,
+               slot.workspace_id, slot.generation, request_id)
+    return _open(load_key(key_file), aad, slot.ciphertext)
+
+
 def deployment_version(db, slot):
     from app.models import EditorPasswordRollout
     from sqlalchemy import inspect, func
