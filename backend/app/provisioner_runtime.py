@@ -8,6 +8,7 @@ from contextvars import ContextVar,copy_context
 from functools import wraps
 import json
 import hashlib
+import logging
 from dataclasses import asdict
 import os
 from pathlib import Path, PurePosixPath
@@ -397,8 +398,11 @@ res.on('end',()=>{try{const h=JSON.parse(body);if(res.statusCode!==200||!['alive
     def _collector_ready(self,req):
         ws,uid,_,_,_,_,config=self._collector_spec(req)
         # 既存管理backendの非root clientを使う。鍵の追加配布・新container起動はしない。
-        script='''import signal
-signal.signal(signal.SIGALRM,signal.SIG_DFL);signal.setitimer(signal.ITIMER_REAL,2)
+        script='''import signal,sys,time
+started=time.monotonic()
+def stage(name):
+ print('collector-stage',name,int((time.monotonic()-started)*1000),file=sys.stderr,flush=True)
+stage('imports')
 import os,json,time,hashlib,sys
 from uuid import uuid4
 from app.submission_rpc import pack,unpack,canonical,MAX_REQUEST,MAX_RESPONSE,RPCKeys
@@ -408,6 +412,8 @@ from app.db.database import SessionLocal
 from app.provisioning_jobs import _authorized
 from app import models
 from sqlalchemy import text
+signal.signal(signal.SIGALRM,signal.SIG_DFL);signal.setitimer(signal.ITIMER_REAL,2)
+stage('config')
 request=json.load(sys.stdin);uid=request.pop('owner_uid');client=request.pop('client_uid')
 endpoint=request.pop('endpoint');basis_id=request.pop('basis_id');request_id=request.pop('recovery_request', None)
 cleanup=request.pop('cleanup', None)
@@ -415,6 +421,7 @@ if (os.geteuid(),os.getegid())!=(client,client):raise RuntimeError('Non-root cli
 settings=json.loads(private_bytes(sys.argv[1],65536));templates=settings['collector_templates']
 tpl=templates.get(str(request['target']['student_id'])) or templates.get('default')
 if not tpl or int(tpl['owner_uid'])!=uid:raise RuntimeError('Collector client configuration mismatch')
+stage('db')
 with SessionLocal() as db:
  db.execute(text('SET LOCAL statement_timeout=1000'));db.execute(text('SET LOCAL lock_timeout=500'))
  row=db.get(models.WorkWorkspaceProvisioning,request['workspace_id'])
@@ -422,6 +429,7 @@ with SessionLocal() as db:
  if request_id is not None:
   from app.provisioning_jobs import require_original_request
   require_original_request(db,row,request_id)
+ stage('authorization')
  if cleanup is None:
   basis=_authorized(db,row)
  else:
@@ -431,11 +439,15 @@ with SessionLocal() as db:
  if expected!=request['target'] or basis.source_generation!=request['generation']:raise RuntimeError('Current target mismatch')
  if row.state=='READY' and row.collector_endpoint!=endpoint:raise RuntimeError('Endpoint mismatch')
  db.rollback()
+stage('sign')
 keys=[private_bytes(tpl[name+'_key_file'],64) for name in ('request','response')]
 RPCKeys(*keys)
 now=int(time.time());request.update(version=1,operation='READINESS',nonce=str(uuid4()),issued_at=now,expires_at=now+5)
 t=UnixSocketTransport(endpoint,uid,enabled=True)
-reply=t.exchange(pack(request,keys[0],b'COLLECTOR_READINESS_REQUEST\\0',MAX_REQUEST),timeout=1,max_response=MAX_RESPONSE+4)
+frame=pack(request,keys[0],b'COLLECTOR_READINESS_REQUEST\\0',MAX_REQUEST)
+stage('exchange')
+reply=t.exchange(frame,timeout=1,max_response=MAX_RESPONSE+4)
+stage('verify')
 result=unpack(reply,keys[1],b'COLLECTOR_READINESS_RESPONSE\\0',MAX_RESPONSE)
 if result!={'binding':hashlib.sha256(canonical(request)).hexdigest(),'ready':True}:raise RuntimeError('Readiness binding mismatch')
 if not request['issued_at']<=int(time.time())<request['expires_at']:raise RuntimeError('Readiness expired')
@@ -449,8 +461,30 @@ print('READY',end='')
         if req.get('operation') in ('CLEANUP_INSPECT', 'CLEANUP_APPLY'):
             request['cleanup'] = [req['operation_id'], req['request_id']]
         args=['docker','exec','-i',self.readiness_client_container,'python','-B','-c',script,self.readiness_client_settings]
-        result=self._run_command(args,input=json.dumps(request),capture_output=True,text=True,timeout=3)
-        return result.returncode==0 and result.stdout=='READY'
+        # Bound launch and imports separately from the two-second probe budget.
+        started = time.monotonic()
+        try:
+            result = self._run_command(args, input=json.dumps(request),
+                                       capture_output=True, text=True, timeout=5)
+        except subprocess.TimeoutExpired as error:
+            self._log_collector_probe_failure(error.stderr, 'timeout', started)
+            return False
+        if result.returncode == 0 and result.stdout == 'READY':
+            return True
+        self._log_collector_probe_failure(result.stderr, result.returncode, started)
+        return False
+
+    @staticmethod
+    def _log_collector_probe_failure(stderr, status, started):
+        if isinstance(stderr, bytes):
+            stderr = stderr.decode('ascii', errors='replace')
+        stages = re.findall(
+            r'^collector-stage (imports|config|db|authorization|sign|exchange|verify) ([0-9]{1,8})$',
+            stderr or '', re.MULTILINE)
+        stage, elapsed = stages[-1] if stages else ('launch', '-')
+        logging.getLogger(__name__).warning(
+            'Collector readiness failed: stage=%s elapsed_ms=%s total_ms=%d status=%s',
+            stage, elapsed, int((time.monotonic() - started) * 1000), status)
 
     def _ensure_dir_private(self, path, uid):
         path.mkdir(parents=True, exist_ok=True)
