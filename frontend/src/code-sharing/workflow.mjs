@@ -397,6 +397,9 @@ export function createWorkflow({ request, state = initialState(), storage = null
       if (e !== epoch) return
       if (result.state === 'CONFIRMED' && uuid(result.basis_id)) {
         save(key() + ':environment', null); await refreshWork()
+      } else if (result.state === 'PROCESSING' && result.outcome === 'RECORDED'
+          && result.request_id === record.request_id) {
+        s.error = '準備要求は記録済みですが、完了は確認できていません。再実行せず、管理者に確認してください。'
       } else if (result.state === 'UNKNOWN' && result.outcome === 'UNKNOWN'
           && result.request_id === record.request_id
           && (record.previous_basis_id === null || uuid(record.previous_basis_id))) {

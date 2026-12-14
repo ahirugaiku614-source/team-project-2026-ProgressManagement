@@ -452,6 +452,11 @@ def create_task_review_router(member_resolver):
             str(payload.previous_basis_id) if payload.previous_basis_id else None,
             str(payload.session_id) if payload.session_id else None)
 
+    @router.post(root + '/environment/requests/{request_id}/resume-initial')
+    def resume_initial_environment(team_id: int, project_id: int, task_id: int, request_id: UUID,
+                                   user=Depends(member_resolver), runtime=Depends(get_work_environment)):
+        return runtime.resume_initial_preparation(user, team_id, project_id, task_id, str(request_id))
+
     @router.get(root + '/environment/requests/{request_id}')
     def environment_result(team_id: int, project_id: int, task_id: int, request_id: UUID,
                            user=Depends(member_resolver), runtime=Depends(get_work_environment)):
