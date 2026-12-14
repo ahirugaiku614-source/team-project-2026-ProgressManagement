@@ -185,8 +185,12 @@ def process_cleanup(db, provisioner=None, storage=None):
                 elif asset.kind == 'workspace':
                     _workspace_step(db, asset, provisioner)
                 else:
+                    from app.task_review import TaskReviewService
                     project = storage or get_project_storage()
-                    pins = project.cleanup_project(asset.binding['project_id'], asset.id, asset.pins)
+                    project_id = asset.binding['project_id']
+                    bases = db.query(m.WorkBasis).filter_by(team_id=team.id, project_id=project_id)
+                    basis_records = {f'{basis.id}.basis': TaskReviewService._basis_record(basis) for basis in bases}
+                    pins = project.cleanup_project(project_id, asset.id, asset.pins, basis_records=basis_records)
                     if asset.pins is None:
                         asset.pins, asset.state = pins, 'PREPARED'
                     else:

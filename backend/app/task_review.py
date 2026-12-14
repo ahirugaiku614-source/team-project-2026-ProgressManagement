@@ -182,7 +182,8 @@ class TaskReviewService:
             self.db.add(row);self.db.commit()
             return row
 
-    def _basis_record(self,basis):
+    @staticmethod
+    def _basis_record(basis):
         return {key:getattr(basis,key) for key in ('id','member_id','team_id','project_id','task_id',
             'workspace_id','source_generation','folder_path','binding_version','base_commit','policy_version')}
 

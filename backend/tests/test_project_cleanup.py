@@ -1,4 +1,5 @@
 import os
+import json
 from pathlib import Path
 import sys
 import tempfile
@@ -114,3 +115,70 @@ class ProjectCleanupTests(unittest.TestCase):
         with self.assertRaises(StorageConflict):
             self.storage.cleanup_project(3, self.op, pins)
         self.assertEqual(self.storage.status(3)["repository_state"], "ready")
+
+    def store_basis(self):
+        from app.submission_git import SubmissionReviewGit
+
+        basis = str(uuid.uuid4())
+        with SubmissionReviewGit(self.storage).session(1) as git:
+            commit = git.main_commit()
+            entry = {"id": basis, "project_id": 1, "team_id": 1, "base_commit": commit}
+            git.journal_create(basis, "basis", entry)
+            with git.new_directory(git.shared, "refs") as refs, git.new_directory(refs, "work-bases") as bases:
+                git.write_once(bases, basis, (commit + "\n").encode("ascii"))
+        return {basis + ".basis": entry}
+
+    def test_bound_basis_journal_is_removed_with_its_git_project(self):
+        records = self.store_basis()
+        pins = self.storage.cleanup_project(1, self.op, basis_records=records)
+        self.assertIn("basis_journal", pins)
+        self.assertEqual(self.storage.cleanup_project(1, self.op, pins, basis_records=records), pins)
+        self.assertEqual(self.storage.cleanup_project(1, self.op, pins, basis_records=records), pins)
+        self.assertFalse(self.target.exists())
+
+    def test_basis_journal_cannot_authorize_foreign_or_unpinned_evidence(self):
+        records = self.store_basis()
+        name, basis = next(iter(records.items()))
+        journal = self.target / "submission-journal"
+        with self.assertRaises(StorageConflict):
+            self.storage.cleanup_project(1, self.op)
+        with self.assertRaises(StorageConflict):
+            self.storage.cleanup_project(1, self.op, basis_records={name: dict(basis, team_id=2)})
+        unrelated = journal / (str(uuid.uuid4()) + ".intent")
+        unrelated.write_text("{}", encoding="ascii")
+        with self.assertRaises(StorageConflict):
+            self.storage.cleanup_project(1, self.op, basis_records=records)
+        unrelated.unlink()
+        ref = self.target / "shared.git" / "refs" / "work-bases" / basis["id"]
+        ref.write_text("1" * 40 + "\n", encoding="ascii")
+        with self.assertRaises(StorageConflict):
+            self.storage.cleanup_project(1, self.op, basis_records=records)
+        self.assertEqual(json.loads((journal / name).read_text()), basis)
+
+    def test_bound_basis_journal_rejects_links_without_touching_other_files(self):
+        records = self.store_basis()
+        name = next(iter(records))
+        entry = self.target / "submission-journal" / name
+        original = self.root / "outside-project-basis"
+        entry.rename(original)
+        entry.symlink_to(original)
+        with self.assertRaises(StorageConflict):
+            self.storage.cleanup_project(1, self.op, basis_records=records)
+        entry.unlink()
+        os.link(original, entry)
+        with self.assertRaises(StorageConflict):
+            self.storage.cleanup_project(1, self.op, basis_records=records)
+        self.assertTrue(original.samefile(entry))
+        self.assertEqual(json.loads(original.read_text()), records[name])
+
+    def test_missing_project_with_basis_cannot_be_pinned_as_absent(self):
+        records = self.store_basis()
+        moved = self.root / "preserved-project"
+        self.target.rename(moved)
+        with self.assertRaises(StorageConflict):
+            self.storage.cleanup_project(1, self.op, basis_records=records)
+        legacy_pins = self.storage.cleanup_project(1, self.op)
+        self.assertIsNone(legacy_pins["target"])
+        with self.assertRaises(StorageConflict):
+            self.storage.cleanup_project(1, self.op, legacy_pins, basis_records=records)
+        self.assertTrue((moved / "submission-journal" / next(iter(records))).exists())
