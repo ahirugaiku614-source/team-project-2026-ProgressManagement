@@ -105,6 +105,35 @@ class TeamLeaveTests(unittest.TestCase):
                 self.assertEqual(db.query(models.WorkBasis).filter_by(team_id=1, member_id=2).one().state, "REVOKED")
         self.assertEqual(self.call("leave-preview", 1).status_code, 403)
 
+    def test_leave_preserves_closed_editor_and_allows_other_members_to_leave(self):
+        operation_id, workspace, basis = (str(uuid4()) for _ in range(3))
+        now = datetime.utcnow()
+        with Session(self.engine) as db, db.begin():
+            db.add(models.WorkBasis(id=basis, workspace_id=workspace, source_generation=1,
+                                    member_id=2, team_id=1, project_id=1, task_id=1,
+                                    folder_path="assignments/task-1", binding_version="initial",
+                                    base_commit="a"*40, policy_version=1, state="ACTIVE", created_at=now))
+            db.flush()
+            db.add(models.WorkWorkspaceProvisioning(workspace_id=workspace, basis_id=basis,
+                member_id=2, team_id=1, project_id=1, task_id=1, source_generation=1,
+                state="READY", created_at=now, updated_at=now))
+            db.flush()
+            db.add(models.WorkEditorAvailability(operation_id=operation_id, workspace_id=workspace,
+                basis_id=basis, generation=1, request_id=str(uuid4()), container_id="b"*64,
+                files="c"*64, state="SUSPENDED"))
+
+        self.assertEqual(self.call("leave", 2, body=self.request()).status_code, 409)
+        self.assertEqual(self.call("leave", 1, body=self.request(successor=2)).status_code, 200)
+        self.assertEqual(self.call("leave", 2, team=2, body=self.request(True)).status_code, 200)
+        last_leave = self.request(True)
+        self.assertEqual(self.call("leave", 2, body=last_leave).status_code, 409)
+        with Session(self.engine) as db, db.begin():
+            self.assertFalse(db.get(models.Team, 1).deleting)
+            self.assertIsNone(db.get(models.TeamLeaveOperation, last_leave["operation_id"]))
+            self.assertEqual(db.get(models.WorkWorkspaceProvisioning, workspace).state, "READY")
+            db.get(models.WorkEditorAvailability, operation_id).state = "RESUMED"
+        self.assertEqual(self.call("leave", 2, body=last_leave).status_code, 200)
+
     def test_scoped_revocation_and_history(self):
         now = datetime.utcnow()
         with Session(self.engine) as db, db.begin():

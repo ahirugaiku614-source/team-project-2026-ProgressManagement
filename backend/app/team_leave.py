@@ -106,6 +106,17 @@ def leave(team_id: int, request: LeaveRequest, claims=Depends(verify_firebase_to
     is_last = not remaining
     if is_last != request.confirm_delete:
         raise HTTPException(409, "Team membership changed; confirm again")
+    # Availability changes hold a shared team lock while they close the gate.
+    # An exclusive leave cannot revoke the target needed to resume that Editor.
+    pending = db.query(models.WorkEditorAvailability.operation_id).join(
+        models.WorkWorkspaceProvisioning,
+        models.WorkWorkspaceProvisioning.workspace_id == models.WorkEditorAvailability.workspace_id,
+    ).filter(models.WorkWorkspaceProvisioning.team_id == team_id,
+             models.WorkEditorAvailability.state != "RESUMED")
+    if not is_last:
+        pending = pending.filter(models.WorkWorkspaceProvisioning.member_id == actor.id)
+    if pending.first() is not None:
+        raise HTTPException(409, "Resume the affected Editor before leaving the team")
     if member.role == "owner" and remaining:
         successor = remaining.get(request.successor_id)
         if successor is None:

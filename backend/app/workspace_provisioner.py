@@ -396,11 +396,15 @@ class WorkspaceProvisioner:
     def retire(self, db, workspace_id):
         """作業環境ランタイムと動的ルートを安全に停止し、DB記録や未提出ファイルは保全する。"""
         _canonical_uuid(workspace_id)
-        row = db.get(models.WorkWorkspaceProvisioning, workspace_id, populate_existing=True)
+        row = db.query(models.WorkWorkspaceProvisioning).filter_by(
+            workspace_id=workspace_id).populate_existing().with_for_update().one_or_none()
         if row is None:
             return None
         if row.state == 'RETIRED':
             return _public_status(row, None, gateway_enabled=False)
+        from app.editor_availability import closed_editor_state
+        if closed_editor_state(db, workspace_id) is not None:
+            raise ProviderUnavailable('Editor availability operation prevents retirement')
         retire_fn = getattr(self.driver, 'retire', None)
         if retire_fn is not None:
             retire_fn(row)

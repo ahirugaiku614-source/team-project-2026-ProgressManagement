@@ -77,6 +77,17 @@ def validate_personal(value, *, provision):
 
 ROLLOUT_OPS = {"PASSWORD_INSPECT", "PASSWORD_APPLY", "PASSWORD_STATUS"}
 CLEANUP_OPS = {"CLEANUP_INSPECT", "CLEANUP_APPLY", "CLEANUP_STATUS"}
+AVAILABILITY_OPS = {"AVAILABILITY_SUSPEND", "AVAILABILITY_RESUME", "AVAILABILITY_STATUS"}
+AVAILABILITY_STATES = {"MISSING", "DRAINING", "STOP_REQUESTED", "SUSPENDED", "START_REQUESTED", "RESUMED"}
+
+
+def validate_availability(value):
+    if not isinstance(value, dict) or set(value) != {"operation_id", "container_id", "files"}:
+        reject()
+    uuid_text(value["operation_id"])
+    for key in ("container_id", "files"):
+        if not isinstance(value[key], str) or not re.fullmatch("[0-9a-f]{64}", value[key]):
+            reject()
 
 
 def validate_cleanup_pins(value):
@@ -132,6 +143,10 @@ def validate_provision_request(request, now):
     if request.get('operation') == 'RECOVER':
         fields.add('request_id')
         uuid_text(request.get('request_id'))
+    if request.get('operation') in AVAILABILITY_OPS:
+        fields.update(('request_id', 'availability'))
+        uuid_text(request.get('request_id'))
+        validate_availability(request.get('availability'))
     if request.get('operation') in CLEANUP_OPS:
         fields.update(('operation_id', 'request_id'))
         uuid_text(request.get('operation_id'))
@@ -144,18 +159,18 @@ def validate_provision_request(request, now):
         validate_personal(request.get("editor_password"), provision=False)
         validate_rollout(request.get("rollout"), request["operation"], request["editor_password"])
     if 'editor_password' in request:
-        if request.get('operation') not in {'PROVISION', 'LOOKUP', 'RECOVER'} | ROLLOUT_OPS | CLEANUP_OPS:
+        if request.get('operation') not in {'PROVISION', 'LOOKUP', 'RECOVER'} | ROLLOUT_OPS | CLEANUP_OPS | AVAILABILITY_OPS:
             reject()
         fields.add('editor_password')
         personal = request['editor_password']
         carries_hash = request['operation'] == 'PROVISION' or (
             request['operation'] == 'RECOVER' and isinstance(personal, dict) and 'phc' in personal)
         validate_personal(personal, provision=carries_hash)
-        if request['operation'] == 'RECOVER' and personal['request_id'] != request['request_id']:
+        if request['operation'] in {'RECOVER'} | AVAILABILITY_OPS and personal['request_id'] != request['request_id']:
             reject()
     if set(request) != fields:
         reject()
-    if request['version'] != 1 or request['operation'] not in {'PROVISION', 'VERIFY', 'RETIRE', 'LOOKUP', 'RECOVER', 'PASSWORD_CAPABILITY'} | ROLLOUT_OPS | CLEANUP_OPS:
+    if request['version'] != 1 or request['operation'] not in {'PROVISION', 'VERIFY', 'RETIRE', 'LOOKUP', 'RECOVER', 'PASSWORD_CAPABILITY'} | ROLLOUT_OPS | CLEANUP_OPS | AVAILABILITY_OPS:
         reject()
     for name in ('workspace_id', 'basis_id', 'nonce'):
         uuid_text(request[name])
@@ -219,6 +234,13 @@ class ProvisionerRPCServer:
                                                   'task_id', 'member_id', 'source_generation', 'request_id', 'operation_id')})
         elif op in ROLLOUT_OPS:
             payload = self.executor.password_rollout(req)
+        elif op in AVAILABILITY_OPS:
+            payload = {
+                "state": self.executor.change_editor_availability(req),
+                "workspace_id": req["workspace_id"],
+                "request_id": req["request_id"],
+                "availability": req["availability"],
+            }
         elif op == 'PASSWORD_CAPABILITY':
             payload = {'supported': self.executor.supports_personal_password()}
         elif op == 'PROVISION':
@@ -266,7 +288,7 @@ class RemoteProvisionerDriver:
         self.issuer = ProvisionerAuthorizationIssuer(auth_key)
         self.clock = clock
 
-    def _call(self, operation, workspace_id, basis_id, member_id, team_id, project_id, task_id, source_generation, *, request_id=None, credential=None, rollout=None, cleanup=None):
+    def _call(self, operation, workspace_id, basis_id, member_id, team_id, project_id, task_id, source_generation, *, request_id=None, credential=None, rollout=None, cleanup=None, availability=None):
         now = int(self.clock())
         nonce = str(uuid4())
         req = {
@@ -288,6 +310,8 @@ class RemoteProvisionerDriver:
             req["rollout"] = rollout
         if cleanup is not None:
             req.update(cleanup)
+        if availability is not None:
+            req["availability"] = availability
         if request_id is not None:
             req['request_id'] = str(UUID(request_id))
         if credential is not None:
@@ -301,7 +325,7 @@ class RemoteProvisionerDriver:
         raw_frame = pack(req, self.keys.request_key, REQUEST_DOMAIN, MAX_FRAME)
         if isinstance(self.transport, UnixSocketTransport):
             max_to = getattr(self.transport, 'max_timeout', 10)
-            rpc_timeout = max_to if operation in {'PROVISION', 'RECOVER'} | ROLLOUT_OPS | CLEANUP_OPS else min(10, max_to)
+            rpc_timeout = max_to if operation in {'PROVISION', 'RECOVER'} | ROLLOUT_OPS | CLEANUP_OPS | AVAILABILITY_OPS else min(10, max_to)
             raw_reply = self.transport.exchange(
                 raw_frame, timeout=rpc_timeout, max_response=MAX_FRAME + 4,
                 distinguish_timeout=(operation == 'PROVISION'),
@@ -328,6 +352,21 @@ class RemoteProvisionerDriver:
                 or reply.get("container_id") != parameters["container_id"]):
             raise ProviderUnavailable("Rollout response mismatch")
         return reply
+
+    def editor_availability(self, spec, request_id, operation_id, action, *, container_id, files):
+        operation = "AVAILABILITY_" + action.upper()
+        if operation not in AVAILABILITY_OPS:
+            reject()
+        pins = {"operation_id": operation_id, "container_id": container_id, "files": files}
+        validate_availability(pins)
+        reply = self._call(operation, spec.workspace_id, spec.basis_id, spec.member_id, spec.team_id,
+                           spec.project_id, spec.task_id, spec.source_generation, request_id=request_id,
+                           credential=getattr(spec, "credential", None), availability=pins)
+        if ((reply.get("workspace_id"), reply.get("request_id"), reply.get("availability"))
+                != (spec.workspace_id, request_id, pins)
+                or reply.get("state") not in AVAILABILITY_STATES):
+            raise ProviderUnavailable("Editor availability response mismatch")
+        return reply["state"]
 
     def supports_personal_password(self, spec):
         reply = self._call('PASSWORD_CAPABILITY', spec.workspace_id, spec.basis_id, spec.member_id,

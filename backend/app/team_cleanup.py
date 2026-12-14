@@ -22,6 +22,9 @@ def _inventory(db, team):
     rows = {r.workspace_id: r for r in db.query(m.WorkWorkspaceProvisioning).filter_by(team_id=team)}
     operations = db.query(m.WorkEnvironmentOperation).filter_by(team_id=team).all()
     if (any(o.state != 'CONFIRMED' for o in operations)
+            or db.query(m.WorkEditorAvailability.operation_id).filter(
+                m.WorkEditorAvailability.workspace_id.in_(rows),
+                m.WorkEditorAvailability.state != 'RESUMED').first()
             or db.query(m.TaskSubmission).filter_by(team_id=team, state='PROCESSING').first()
             or db.query(m.ChangeRequestIntegration).filter(
                 m.ChangeRequestIntegration.project_id.in_(projects),

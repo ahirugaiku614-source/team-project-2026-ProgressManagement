@@ -248,6 +248,9 @@ class EditingSessions:
     def open(self, actor, basis):
         target = lock_target(self.db, actor, basis.team_id, basis.project_id, basis.task_id)
         if basis.member_id != actor.id or basis.state != 'ACTIVE':raise TaskReviewError('WORK_BASIS_INACTIVE')
+        from app.editor_availability import closed_editor_state
+        if closed_editor_state(self.db, basis.workspace_id) is not None:
+            raise EditorAuthorizationDenied('Editor unavailable')
         row = models.WorkEditingSession(id=str(uuid4()), basis_id=basis.id, member_id=actor.id,
             capture_policy=self.capture_policy,
             expires_at=datetime.utcfromtimestamp(self.clock()) + timedelta(minutes=10))
@@ -333,7 +336,9 @@ class WorkEnvironment:
             .order_by(models.WorkBasis.created_at.desc())
             .first()
         )
-        launch_enabled = ready and connected and self.editor_gateway
+        from app.editor_availability import closed_editor_state
+        availability = closed_editor_state(db, active_basis.workspace_id) if active_basis else None
+        launch_enabled = ready and connected and self.editor_gateway and availability is None
         prov = self.provisioner.status_for_basis(
             self.service.db, active_basis, gateway_enabled=launch_enabled)
         return {'state': 'CONFIGURED' if ready else 'UNAVAILABLE', 'launch_enabled': launch_enabled,
@@ -342,6 +347,7 @@ class WorkEnvironment:
                 'capture_policy': self.sessions.capture_policy,
                 'reason': None if ready and connected else 'EDIT_SESSION_UNVERIFIED',
                 'provisioning_enabled': bool(getattr(self.provisioner, 'enabled', False)),
+                'editor_availability': availability,
                 **prov}
 
     def provision_basis(self, actor, basis, *, retry=True):
@@ -349,6 +355,9 @@ class WorkEnvironment:
         lock_target(db, actor, basis.team_id, basis.project_id, basis.task_id)
         if basis.member_id != actor.id or basis.state != 'ACTIVE':
             raise TaskReviewError('WORK_BASIS_INACTIVE')
+        from app.editor_availability import closed_editor_state
+        if closed_editor_state(db, basis.workspace_id) is not None:
+            raise EditorAuthorizationDenied('Editor unavailable')
         if not getattr(self.provisioner, 'enabled', False):
             raise ProviderUnavailable('Workspace provisioner is not connected')
         prov = self.provisioner.provision(db, actor, basis, retry=retry)
@@ -467,8 +476,10 @@ class WorkEnvironment:
             result = self.operation_public(existing)
             if getattr(self.provisioner, 'enabled', False) and existing.state == 'CONFIRMED' and existing.result_basis_id:
                 existing_basis = db.get(models.WorkBasis, existing.result_basis_id, populate_existing=True)
+                from app.editor_availability import closed_editor_state
+                available = existing_basis and closed_editor_state(db, existing_basis.workspace_id) is None
                 result.update(self.provisioner.status_for_basis(
-                    db, existing_basis, gateway_enabled=self.editor_gateway))
+                    db, existing_basis, gateway_enabled=self.editor_gateway and bool(available)))
             return result
         if not self.status(actor, team, project, task)['prepare_enabled']:
             raise ProviderUnavailable('Environment is not connected')

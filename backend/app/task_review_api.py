@@ -335,6 +335,12 @@ def require_current_editor_password(db, workspace_id, generation):
         raise PublicError(403, 'EDITOR_CONNECTION_STOPPED')
 
 
+def require_editor_available(db, workspace_id):
+    from app.editor_availability import closed_editor_state
+    if closed_editor_state(db, workspace_id) is not None:
+        raise PublicError(403, 'EDITOR_CONNECTION_STOPPED')
+
+
 class ReviewInput(BaseModel):
     model_config = ConfigDict(extra='forbid')
     submission_id: UUID
@@ -525,6 +531,7 @@ def create_task_review_router(member_resolver):
     def editing_session(team_id: int, project_id: int, task_id: int, basis_id: UUID, payload: EmptyInput,
                         user=Depends(member_resolver), runtime=Depends(get_work_environment)):
         basis = scope(runtime.service, user, team_id, project_id, task_id, basis_id)
+        require_editor_available(runtime.service.db, basis.workspace_id)
         return runtime.sessions.open(user, basis)
 
     @router.post(root + '/{basis_id}/editing-sessions/{session_id}/revoke')
@@ -549,7 +556,13 @@ def create_task_review_router(member_resolver):
         session = runtime.service.db.get(models.WorkEditingSession, str(payload.session_id))
         if session is None or session.basis_id != basis.id:raise PublicError(403, 'REVIEW_FORBIDDEN')
         target = lock_target(runtime.service.db, user, team_id, project_id, task_id)
-        runtime.sessions.verify(target, session.id, basis.source_generation, prelocked_target=target)
+        require_editor_available(runtime.service.db, basis.workspace_id)
+        try:
+            runtime.sessions.verify(target, session.id, basis.source_generation, prelocked_target=target)
+        except EditorAuthenticationDenied:
+            raise PublicError(401, 'AUTHENTICATION_REQUIRED') from None
+        except EditorAuthorizationDenied:
+            raise PublicError(403, 'REVIEW_FORBIDDEN') from None
         require_current_editor_password(runtime.service.db, basis.workspace_id, basis.source_generation)
         token = secrets.token_urlsafe(32)
         from datetime import timedelta
@@ -578,6 +591,7 @@ def create_task_review_router(member_resolver):
                         payload: EmptyInput | None = None,
                         user=Depends(member_resolver), runtime=Depends(get_work_environment)):
         basis = scope(runtime.service, user, team_id, project_id, task_id, basis_id)
+        require_editor_available(runtime.service.db, basis.workspace_id)
         return runtime.provision_basis(user, basis, retry=True)
 
     async def _gate_admission(request: Request):
@@ -727,6 +741,7 @@ def create_task_review_router(member_resolver):
                     actor = db.get(models.User, session.member_id)
                     target = lock_target(db,actor,basis.team_id,basis.project_id,basis.task_id)
                     runtime.sessions.verify(target, session.id, basis.source_generation, prelocked_target=target)
+                require_editor_available(db, str(workspace_id))
                 require_current_editor_password(db, str(workspace_id), basis.source_generation)
             finally:
                 workspace_ms = (time.perf_counter() - workspace_started) * 1000
