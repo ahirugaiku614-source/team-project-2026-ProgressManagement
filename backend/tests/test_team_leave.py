@@ -4,6 +4,7 @@ from datetime import datetime, timedelta
 import importlib
 import os
 from pathlib import Path
+from tempfile import TemporaryDirectory
 from threading import Barrier
 import unittest
 from unittest.mock import Mock, patch
@@ -172,6 +173,58 @@ class TeamLeaveTests(unittest.TestCase):
         replay = self.call("leave", 2, team=2, body=request)
         self.assertEqual((replay.status_code, replay.json()), (first.status_code, first.json()))
         self.assertEqual(self.call("leave", 2, team=2, body=dict(request, confirm_delete=False)).status_code, 409)
+
+    @unittest.skipUnless(os.name == "posix" and Path("/proc/self/fdinfo").is_dir(), "Linux Git storage required")
+    def test_resume_project_cleanup_with_registered_basis_journal(self):
+        from app.project_storage import ProjectStorage
+        from app.task_review import TaskReviewGit, TaskReviewService
+        from app.team_cleanup import process_cleanup
+
+        directory = TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        storage = ProjectStorage(directory.name)
+        storage.initialize(1)
+        storage.initialize(2)
+        basis_id, workspace_id, request_id = (str(uuid4()) for _ in range(3))
+        stamp = datetime.utcnow()
+        scope = dict(team_id=2, project_id=2, task_id=2, member_id=2)
+        with TaskReviewGit(storage).session(2) as git:
+            basis = models.WorkBasis(id=basis_id, workspace_id=workspace_id, source_generation=1,
+                folder_path="assignments/task-2", binding_version="synthetic", base_commit=git.main_commit(),
+                policy_version=1, state="ACTIVE", created_at=stamp, **scope)
+            git.pin_basis(basis.id, basis.base_commit)
+            git.journal_create(basis.id, "basis", TaskReviewService._basis_record(basis))
+        with Session(self.engine) as db, db.begin():
+            db.add(basis)
+            db.add(models.WorkWorkspaceRevision(workspace_id=workspace_id, generation=1))
+            db.add(models.WorkWorkspaceProvisioning(workspace_id=workspace_id, basis_id=basis_id,
+                source_generation=1, state="READY", created_at=stamp, updated_at=stamp, **scope))
+            db.add(models.WorkEnvironmentOperation(id=str(uuid4()), request_id=request_id,
+                result_basis_id=basis_id, state="CONFIRMED", **scope))
+        request = self.request(confirm=True)
+        self.assertEqual(self.call("leave", 2, team=2, body=request).status_code, 200)
+        with Session(self.engine) as db:
+            self.assertTrue(process_cleanup(db, storage=storage))
+            rows = db.query(models.TeamCleanupAsset).filter_by(operation_id=request["operation_id"]).all()
+            workspace = next(row for row in rows if row.kind == "workspace")
+            project = next(row for row in rows if row.kind == "project")
+            self.assertEqual(project.state, "NEW")
+            self.assertEqual(workspace.binding["request_id"], request_id)
+            # Synthetic representation of an existing verified workspace cleanup receipt.
+            workspace.state = "DONE"
+            db.commit()
+            for expected in ("PREPARED", "DONE"):
+                self.assertTrue(process_cleanup(db, storage=storage))
+                self.assertEqual(db.get(models.TeamCleanupAsset, project.id).state, expected)
+                self.assertIsNotNone(db.get(models.WorkWorkspaceProvisioning, workspace_id))
+            self.assertTrue(process_cleanup(db, storage=storage))
+            self.assertIsNone(db.get(models.WorkWorkspaceProvisioning, workspace_id))
+            self.assertIsNone(db.get(models.Team, 2))
+            self.assertIsNotNone(db.get(models.Team, 1))
+            self.assertFalse(db.get(models.TeamLeaveOperation, request["operation_id"]).deletion_pending)
+            self.assertFalse(process_cleanup(db, storage=storage))
+        self.assertEqual(storage.status(1)["repository_state"], "ready")
+        self.assertEqual(storage.status(2)["repository_state"], "missing")
 
     def race(self, first, second):
         if self.engine.dialect.name != "postgresql":

@@ -296,7 +296,51 @@ class ProjectStorage:
             else:
                 raise StorageConflict("Unexpected project asset")
 
-    def cleanup_project(self, project_id, operation_id, pins=None):
+    def _cleanup_basis_journal(self, project, expected, mount, *, verify_refs):
+        from app.review_git import ReviewGit
+        from app.submission_git import decode_record, exact
+
+        if expected is None:
+            raise StorageConflict("Missing project basis bindings")
+        with self._directory(project, "submission-journal") as journal:
+            pin = self._pin(journal)
+            owner, info = os.fstat(project), os.fstat(journal)
+            if (pin[2] != mount or (info.st_uid, info.st_gid) != (owner.st_uid, owner.st_gid)
+                    or stat.S_IMODE(info.st_mode) != 0o700):
+                raise StorageConflict("Unsafe project journal directory")
+            records = set(os.listdir(journal))
+            if records - expected.keys() or (verify_refs and records != expected.keys()):
+                raise StorageConflict("Unbound project journal entries")
+            reader = ReviewGit(self)
+            for name in records:
+                info = os.stat(name, dir_fd=journal, follow_symlinks=False)
+                if ((info.st_uid, info.st_gid) != (owner.st_uid, owner.st_gid)
+                        or stat.S_IMODE(info.st_mode) != 0o600):
+                    raise StorageConflict("Unsafe project journal record")
+                if not exact(decode_record(reader.read(journal, name, expected=info)), expected[name]):
+                    raise StorageConflict("Project journal does not match its basis")
+            if verify_refs:
+                with self._directory(project, "shared.git") as reader.shared:
+                    packed = reader.packed_refs()
+                    prefix = b"refs/work-bases/"
+                    names = {ref[len(prefix):] for ref in packed if ref.startswith(prefix)}
+                    try:
+                        with self._directory(reader.shared, "refs") as refs:
+                            with self._directory(refs, "work-bases") as bases:
+                                names.update(os.fsencode(name) for name in os.listdir(bases))
+                    except FileNotFoundError:
+                        pass
+                    if names != {record["id"].encode("ascii") for record in expected.values()}:
+                        raise StorageConflict("Unbound project basis references")
+                    for record in expected.values():
+                        basis_id, base_commit = record["id"], record["base_commit"]
+                        ref = b"refs/work-bases/" + basis_id.encode("ascii")
+                        if (reader.read_ref(("work-bases", basis_id)) != base_commit
+                                or (ref in packed and packed[ref] != base_commit)):
+                            raise StorageConflict("Project basis reference does not match its journal")
+            return pin
+
+    def cleanup_project(self, project_id, operation_id, pins=None, *, basis_records=None):
         """管理側の対象を固定し、同一操作で退避したディレクトリだけを削除する。"""
         name = self._id(project_id)
         op = str(uuid.UUID(operation_id))
@@ -304,11 +348,15 @@ class ProjectStorage:
         identity = {"project_id": project_id, "operation_id": op}
         if pins is not None and any(pins.get(k) != v for k, v in identity.items()):
             raise StorageConflict("Cleanup target mismatch")
+        if basis_records and pins is not None and pins["target"] is None:
+            raise StorageConflict("Missing project storage for recorded work bases")
         with self._root() as root:
             root_pin = self._pin(root)
             if pins is not None and pins["root"] != root_pin:
                 raise StorageConflict("Storage root changed")
             if "projects" not in os.listdir(root):
+                if basis_records:
+                    raise StorageConflict("Missing project storage for recorded work bases")
                 if pins is not None and pins["projects"] is not None:
                     raise StorageConflict("Storage directory disappeared")
                 return {**identity, "root": root_pin, "projects": None, "target": None}
@@ -330,6 +378,7 @@ class ProjectStorage:
                         return pins
                     raise StorageConflict("Storage directory changed")
                 target_pin = None
+                journal_pin = None
                 if name in entries:
                     if tomb in entries:
                         raise StorageConflict("Conflicting cleanup directories")
@@ -339,13 +388,22 @@ class ProjectStorage:
                             raise StorageConflict("Project is a separate mount")
                         if pins is not None and target_pin != pins["target"]:
                             raise StorageConflict("Project identity changed")
-                        children = set(os.listdir(target))
-                        if not {".init.lock", "shared.git"} <= children <= {".init.lock", "shared.git", "workspaces"}:
-                            raise StorageConflict("Unexpected project assets")
+                        if ".init.lock" not in os.listdir(target):
+                            raise StorageConflict("Missing project lock")
                         with self._lock(target, wait=False):
+                            children = set(os.listdir(target))
+                            allowed = {".init.lock", "shared.git", "workspaces", "submission-journal"}
+                            if not {".init.lock", "shared.git"} <= children <= allowed:
+                                raise StorageConflict("Unexpected project assets")
                             self._cleanup_tree(target, parent_pin[2])
                             if self._state(target, "shared.git", self._identity(project_id), True) != "ready":
                                 raise StorageConflict("Missing project identity")
+                            if "submission-journal" in children:
+                                journal_pin = self._cleanup_basis_journal(
+                                    target, basis_records, parent_pin[2], verify_refs=True,
+                                )
+                            elif basis_records:
+                                raise StorageConflict("Missing project basis journal")
                             if "workspaces" in children:
                                 with self._directory(target, "workspaces") as workspaces:
                                     for user in os.listdir(workspaces):
@@ -354,13 +412,20 @@ class ProjectStorage:
                                                     workspaces, user, self._identity(project_id, int(user)), False) != "ready"):
                                             raise StorageConflict("Unverified project workspace")
                             if pins is not None:
+                                if journal_pin != pins.get("basis_journal"):
+                                    raise StorageConflict("Project journal identity changed")
                                 if not os.path.samestat(os.fstat(target), os.stat(name, dir_fd=projects, follow_symlinks=False)):
                                     raise StorageConflict("Project identity changed")
                                 self._publish(projects, name, tomb)
                 if pins is None:
                     if tomb in entries:
                         raise StorageConflict("Unbound cleanup directory")
-                    return {**identity, "root": root_pin, "projects": parent_pin, "target": target_pin}
+                    if target_pin is None and basis_records:
+                        raise StorageConflict("Missing project storage for recorded work bases")
+                    result = {**identity, "root": root_pin, "projects": parent_pin, "target": target_pin}
+                    if journal_pin is not None:
+                        result["basis_journal"] = journal_pin
+                    return result
                 if pins["target"] is None:
                     if tomb in os.listdir(projects):
                         raise StorageConflict("Unbound cleanup directory")
@@ -373,11 +438,18 @@ class ProjectStorage:
                         if self._pin(target) != pins["target"]:
                             raise StorageConflict("Cleanup directory identity changed")
                         children = set(os.listdir(target))
-                        if children - {"shared.git", "workspaces", ".init.lock"} or (receipt in entries and children):
+                        allowed = {".init.lock", "shared.git", "workspaces", "submission-journal"}
+                        if children - allowed or (receipt in entries and children):
                             raise StorageConflict("Unexpected cleanup contents")
                         if receipt not in entries:
                             with self._lock(target, wait=False):
                                 self._cleanup_tree(target, parent_pin[2])
+                                if "submission-journal" in children:
+                                    journal = self._cleanup_basis_journal(
+                                        target, basis_records, parent_pin[2], verify_refs=False,
+                                    )
+                                    if journal != pins.get("basis_journal"):
+                                        raise StorageConflict("Project journal identity changed")
                                 self._cleanup_tree(target, parent_pin[2], remove=True)
                                 os.fsync(target)
                                 if os.listdir(target):
