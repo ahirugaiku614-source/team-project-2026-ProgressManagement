@@ -318,7 +318,14 @@ class WorkspaceProvisioner:
         workspaces = db.query(literal('workspace'), retained.c.ws)
         if excluding_workspace is not None:
             workspaces = workspaces.filter(retained.c.ws != excluding_workspace)
-        pending = db.query(literal('pending'), op.id).filter(op.state.in_(('PRE_RPC', 'PROCESSING')))
+        # 基準保存後から準備確定までの間も、結果基準と照合できる環境は一度だけ数える。
+        recorded = db.query(basis.id).filter(
+            basis.id == op.result_basis_id, basis.base_commit == op.base_commit,
+            basis.member_id == op.member_id, basis.team_id == op.team_id,
+            basis.project_id == op.project_id, basis.task_id == op.task_id,
+        ).exists()
+        pending = db.query(literal('pending'), op.id).filter(
+            (op.state == 'PRE_RPC') | ((op.state == 'PROCESSING') & ~recorded))
         if workspaces.union_all(pending).count() >= (self.policy.max_retained or self.policy.max_total):
             raise TaskReviewError('PROVISIONING_RETAINED_CAPACITY_EXCEEDED')
 

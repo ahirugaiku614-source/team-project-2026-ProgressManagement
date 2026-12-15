@@ -1,6 +1,6 @@
 from types import SimpleNamespace
 import unittest
-from unittest.mock import Mock
+from unittest.mock import Mock, patch
 from uuid import uuid4
 
 from app import models
@@ -121,6 +121,33 @@ class EditorAvailabilityTests(unittest.TestCase):
         self.assertFalse(per_member.has_editor_capacity(self.db, self.member.id))
         with self.assertRaisesRegex(TaskReviewError, 'RETAINED_CAPACITY'):
             per_member._check_capacity(self.db, self.owner.id)
+
+    def test_processing_after_basis_commit_counts_the_same_workspace_once(self):
+        args = self.create_ready_editor()
+        op = self.db.query(models.WorkEnvironmentOperation).one()
+        op.state = 'PROCESSING'
+        self.db.commit()
+        with patch.dict('os.environ', EDITOR_MAX_RETAINED='2'):
+            self.provisioner.policy = ProvisioningPolicy(max_total=1, max_per_member=1)
+        check = self.provisioner.check_retained_capacity
+        check(self.db)
+        self.second_basis()
+        with self.assertRaisesRegex(TaskReviewError, 'RETAINED_CAPACITY'):
+            check(self.db)
+        check(self.db, excluding_workspace=args.workspace)
+
+    def test_unresolved_preparation_and_unknown_deployment_keep_distinct_slots(self):
+        args = self.create_ready_editor()
+        row = self.db.get(models.WorkWorkspaceProvisioning, args.workspace)
+        row.state, row.failure_code = 'PROVISIONING', 'PROVISIONING_RESULT_UNKNOWN'
+        op = self.db.query(models.WorkEnvironmentOperation).one()
+        self.provisioner.policy = ProvisioningPolicy(max_total=1, max_per_member=1, max_retained=2)
+        for state, result in [('PRE_RPC', None), ('PROCESSING', None), ('PROCESSING', str(uuid4()))]:
+            op.state, op.result_basis_id, op.base_commit = state, result, None
+            self.db.commit()
+            with self.assertRaisesRegex(TaskReviewError, 'RETAINED_CAPACITY'):
+                self.provisioner.check_retained_capacity(self.db)
+            self.assertFalse(self.provisioner.has_editor_capacity(self.db, row.member_id))
 
     def test_retained_limit_blocks_preparation_before_workspace_creation(self):
         args = self.create_ready_editor()
