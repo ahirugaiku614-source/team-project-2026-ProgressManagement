@@ -52,6 +52,48 @@ class CleanupTests(unittest.TestCase):
             self.assertEqual(self.call(operation,first['pins'])['state'],'COMPLETE')
         self.assertEqual(self.assets.perform.call_count,2)
 
+    def test_suspended_cleanup_requires_matching_signed_editor_id(self):
+        pins = dict(operation_id=str(uuid4()), container_id='a'*64, files='c'*64)
+        result = self.driver.team_cleanup(self.spec, self.rid, self.op, 'INSPECT', suspension=pins)
+        self.assertEqual(result['state'], 'PREPARED')
+        with self.assertRaises(ProviderUnavailable):
+            self.driver.team_cleanup(self.spec, self.rid, self.op, 'INSPECT',
+                                     suspension=dict(pins, container_id='d'*64))
+        self.assets.perform.assert_not_called()
+
+    def test_suspended_inventory_requires_clean_exit_signed_target_and_saved_files(self):
+        assets = object.__new__(WorkspaceAssets)
+        editor, collector = 'a'*64, 'b'*64
+        assets.ws, assets.binding = self.spec.workspace_id, 'binding'
+        assets.req = {'request_id':self.rid}
+        assets.suspension = dict(operation_id=self.op, container_id=editor, files='c'*64)
+        assets.names = {'editor':'editor', 'collector':'collector'}
+        assets.files, assets.roots, assets.personal = (), {}, False
+        assets.verify_consumers, assets.evidence = Mock(), Mock()
+        assets.rt = Mock(static_routes={}, routes_file=self.path)
+        assets.rt._check_recovery_containers.return_value = editor, collector
+        record = dict(state='SUSPENDED', collector_id=collector, context=dict(
+            **assets.suspension, binding=assets.binding, request_id=self.rid, credential=None))
+        rows = [dict(Id=cid, Name='/'+role, Config={'Labels':{'team.provisioning.binding':assets.binding}})
+                for role,cid in zip(assets.names, (editor, collector))]
+        rows[0]['State'] = dict(Status='exited', Running=False, ExitCode=0, Error='', OOMKilled=False)
+        assets.rt._run_docker.side_effect = lambda args: SimpleNamespace(
+            stdout=json.dumps(rows if args[0]=='inspect' else [{'Id':'sha256:'+'f'*64}]))
+        with patch('app.team_cleanup_runtime.private_bytes', side_effect=lambda *_: json.dumps(record)), \
+                patch('app.editor_availability_runtime.measure_saved_files', return_value='c'*64) as measure:
+            self.assertEqual(assets.inspect()['ids']['editor'], editor)
+            rows[0]['State']['OOMKilled'] = True
+            with self.assertRaises(ProviderUnavailable):
+                assets.inspect()
+            rows[0]['State']['OOMKilled'] = False
+            measure.return_value = 'd'*64
+            with self.assertRaises(ProviderUnavailable):
+                assets.inspect()
+            measure.return_value = 'c'*64
+            record['context']['operation_id'] = str(uuid4())
+            with self.assertRaises(ProviderUnavailable):
+                assets.inspect()
+
     def test_lost_reply_does_not_repeat_uncertain_step(self):
         pins = self.call('INSPECT')['pins']
         self.assets.perform.side_effect = ProviderUnavailable('Timed out')

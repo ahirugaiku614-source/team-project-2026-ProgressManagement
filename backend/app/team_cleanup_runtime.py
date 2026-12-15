@@ -28,12 +28,15 @@ class WorkspaceAssets:
         self.req = req
         self.ws = req['workspace_id']
         self.personal = 'editor_password' in req
+        self.suspension = req.get('suspension')
         self.binding = runtime._binding(req)
         self.context = {k: req[k] for k in ('team_id', 'project_id', 'task_id', 'member_id', 'basis_id',
                                             'workspace_id', 'source_generation', 'operation_id', 'request_id')}
         if self.personal:
             require(req['editor_password']['request_id'] == req['request_id'])
             self.context['editor_password'] = req['editor_password']
+        if self.suspension:
+            self.context['suspension'] = self.suspension
         require(runtime.collector_root and runtime.host_collector_root and runtime.rootless_helper_image)
         _, ws_root = runtime._member_workspaces_roots(req['member_id'])
         self.roots = {'workspace': ws_root, 'manifest': ws_root,
@@ -88,11 +91,24 @@ class WorkspaceAssets:
                     if target.is_relative_to(source):
                         require(cid in trusted)
 
+    def suspended_collector(self):
+        path = self.rt.routes_file.parent / 'editor-availability' / (self.ws + '.json')
+        record = json.loads(private_bytes(str(path), 8192))
+        require(record['state'] == 'SUSPENDED' and record['context'] == {
+            **self.suspension, 'request_id': self.req['request_id'], 'binding': self.binding,
+            'credential': self.req.get('editor_password')})
+        return record['collector_id']
+
     def inspect(self):
         runtime = self.rt
         require(self.ws not in runtime.static_routes)
-        runtime._check_recovery_containers(self.req)
-        require(runtime._lookup_runtime(self.req) is not None)
+        stopped = self.suspension['container_id'] if self.suspension else None
+        expected = runtime._check_recovery_containers(self.req, stopped_editor_id=stopped)
+        if self.suspension:
+            from app.editor_availability_runtime import clean_exit, measure_saved_files
+            require(expected == (stopped, self.suspended_collector()))
+            require(measure_saved_files(runtime, self.req) == self.suspension['files'])
+        require(runtime._lookup_runtime(self.req, stopped_editor_id=stopped) is not None)
         rows = json.loads(runtime._run_docker(['inspect', *self.names.values()]).stdout)
         require(len(rows) == 2)
         ids = {}
@@ -100,6 +116,9 @@ class WorkspaceAssets:
             require(row['Name'] == '/' + name and row['Config']['Labels'].get('team.provisioning.binding') == self.binding)
             require(re.fullmatch('[0-9a-f]{64}', row['Id']))
             ids[role] = row['Id']
+        require((ids['editor'], ids['collector']) == expected)
+        if stopped:
+            require(clean_exit(rows[0]['State']))
         helper = json.loads(runtime._run_docker(['image', 'inspect', runtime.rootless_helper_image]).stdout)[0]['Id']
         require(re.fullmatch('sha256:[0-9a-f]{64}', helper))
         inventory = {'ids': ids, 'helper': helper, 'roots': {k: str(v) for k, v in self.roots.items()},
@@ -107,7 +126,7 @@ class WorkspaceAssets:
         self.verify_consumers(inventory)
         if self.personal:
             network = PasswordNetwork(runtime)
-            _, inventory['network'], *_ = network.topology(self.req)
+            _, inventory['network'], *_ = network.topology(self.req, stopped_editor_id=stopped)
             pin = network.pins()
             inventory['gateways'] = [pin['gateway'], pin['session_gateway']]
         for k in self.files:
@@ -157,6 +176,8 @@ class WorkspaceAssets:
         require(row['Id'] == cid and row['Name'] == '/' + name
                 and row['Config']['Labels'].get('team.provisioning.binding') == self.binding)
         require(row['State']['Status'] in ('running', 'exited'))
+        if role == 'editor' and self.suspension:
+            require(row['State']['Status'] == 'exited')
         return row['State']['Status']
 
     def network(self, inventory):
@@ -254,7 +275,18 @@ def cleanup(runtime, req):
     lock = os.open(path.with_suffix('.lock'), os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW, 0o600)
     try:
         fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        return advance(assets, req, path)
+        # 休止・再開と同じロックで、削除台帳の確定まで状態変化を防ぐ。
+        directory = runtime.routes_file.parent / 'editor-availability'
+        directory.mkdir(mode=0o700, exist_ok=True)
+        gate = directory / (assets.ws + '.lock')
+        private_parent(gate)
+        with os.fdopen(os.open(gate, os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW, 0o600), 'rb') as guard:
+            fcntl.flock(guard, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            if assets.suspension:
+                assets.suspended_collector()
+            else:
+                runtime._guard_editor_availability(req)
+            return advance(assets, req, path)
     finally:
         os.close(lock)
 

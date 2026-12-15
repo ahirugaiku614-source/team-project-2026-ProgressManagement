@@ -115,7 +115,13 @@ def leave(team_id: int, request: LeaveRequest, claims=Depends(verify_firebase_to
              models.WorkEditorAvailability.state != "RESUMED")
     if not is_last:
         pending = pending.filter(models.WorkWorkspaceProvisioning.member_id == actor.id)
-    if pending.first() is not None:
+    if is_last and pending.first() is not None:
+        from app.team_cleanup import CleanupPending, _inventory
+        try:
+            _inventory(db, team_id)
+        except CleanupPending:
+            raise HTTPException(409, "Editor state is unconfirmed") from None
+    elif pending.first() is not None:
         raise HTTPException(409, "Resume the affected Editor before leaving the team")
     if member.role == "owner" and remaining:
         successor = remaining.get(request.successor_id)

@@ -172,7 +172,7 @@ class DockerRuntimeExecutor:
         return self._lookup_runtime(req)
 
     @bounded_runtime(8)
-    def _lookup_runtime(self, req):
+    def _lookup_runtime(self, req, *, stopped_editor_id=None):
         """実行中の管理操作の残り時間と、この照合自身の8秒上限の両方を守る。"""
         ws=str(UUID(req['workspace_id']))
         if not self.collector_image:return None
@@ -186,7 +186,16 @@ class DockerRuntimeExecutor:
         if not editor_image or editor_image not in (self.editor_image, self.settings.get('editor_image')):
             return None
         for row,name,image in zip(rows,names,(editor_image,self.collector_image)):
-            if (row.get('Name')!='/'+name or not row.get('State',{}).get('Running')
+            running = row.get('State', {}).get('Running')
+            if stopped_editor_id is not None and name == names[0]:
+                if (req['operation'] not in ('CLEANUP_INSPECT', 'CLEANUP_APPLY')
+                        or req['suspension']['container_id'] != stopped_editor_id
+                        or row['Id'] != stopped_editor_id or running is not False
+                        or row['State']['Status'] != 'exited'):
+                    return None
+            elif not running:
+                return None
+            if (row.get('Name')!='/'+name
                     or row.get('Config',{}).get('Image')!=image
                     or row['Config'].get('User')!=f'{uid}:{uid}'
                     or row['Config'].get('Labels',{}).get('team.provisioning.binding')!=self._binding(req)
@@ -201,8 +210,12 @@ class DockerRuntimeExecutor:
         data=private_bytes(str(proof),4096) if sys.platform=='linux' else proof.read_bytes()
         if json.loads(data)!=self._receipt_body(req,runtime,editor_image):return None
         if 'editor_password' in req:
-            PasswordNetwork(self).topology(req)
-        self._await_readiness(req,runtime,editor_image)
+            PasswordNetwork(self).topology(req, stopped_editor_id=stopped_editor_id)
+        if stopped_editor_id is not None:
+            if not self._collector_ready(req):
+                return None
+        else:
+            self._await_readiness(req,runtime,editor_image)
         return runtime
 
     @staticmethod
@@ -671,6 +684,7 @@ os.replace('personal-config.tmp','config.yaml')
 with open('personal-ready','xb') as f: os.fsync(f.fileno())
 fd=os.open('.',os.O_RDONLY|os.O_DIRECTORY);os.fsync(fd);os.close(fd)"""
         result=self._run_command(['docker','run','--rm','-i','--network','none','--read-only',
+            '--memory','48m','--memory-swap','48m',
             '--pull','never','--cap-drop','ALL','--security-opt','no-new-privileges:true','--user',f'{uid}:{uid}',
             '-v',f'{self.host_runtime_root/ws/"editor-config"}:/target:rw','--entrypoint','python',
             PasswordNetwork(self).pins()['probe_image'],'-IB','-c',script],
@@ -821,6 +835,7 @@ fd=os.open('.',os.O_RDONLY|os.O_DIRECTORY);os.fsync(fd);os.close(fd)"""
         ])
         res = self._run_command(
             ['docker', 'run', '--rm', '-i', '--cap-drop', 'ALL', '--cap-add', 'CHOWN',
+             '--memory', '64m', '--memory-swap', '64m',
              '--cap-add', 'FOWNER', '--cap-add', 'DAC_OVERRIDE', '--user', '0:0',
              '-v', f'{host_ws_root}:/ws_root:ro',
              '-v', f'{host_rt}:/rt:rw',
@@ -1066,7 +1081,6 @@ fd=os.open('.',os.O_RDONLY|os.O_DIRECTORY);os.fsync(fd);os.close(fd)"""
     @bounded_runtime(PROVISIONING_BUDGET_SECONDS, rpc_seconds=PROVISIONING_RPC_SECONDS)
     def team_cleanup(self, req):
         from app.team_cleanup_runtime import cleanup
-        self._guard_editor_availability(req)
         return cleanup(self, req)
 
     def _guard_cleanup(self, req):

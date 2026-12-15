@@ -39,7 +39,9 @@ class Runtime:
 
     def _run_docker(self, args):
         if args == ["inspect", EDITOR]:
-            return SimpleNamespace(stdout=json.dumps([{"Id": EDITOR, "State": {"Status": self.state}}]))
+            state = dict(Status=self.state, Running=self.state == 'running', Error='',
+                         OOMKilled=False, ExitCode=getattr(self, 'exit_code', 0))
+            return SimpleNamespace(stdout=json.dumps([{"Id": EDITOR, "State": state}]))
         self.mutations.append(args)
         if args == ["kill", "--signal", "TERM", EDITOR]:
             self.state = "exited"
@@ -78,6 +80,15 @@ def test_suspend_and_resume_only_mutate_same_editor(availability):
     assert change("resume") == "RESUMED"
     assert change("resume") == "RESUMED"
     assert runtime.mutations == [["kill", "--signal", "TERM", EDITOR], ["start", EDITOR]]
+
+
+def test_abnormal_exit_does_not_confirm_suspension(availability):
+    runtime, change = availability
+    runtime.exit_code = 137
+    for action in ('suspend', 'status'):
+        with pytest.raises(ProviderUnavailable):
+            change(action)
+    assert len(runtime.mutations) == 1
 
 
 def test_requires_gate_identity_and_file_match(availability):
@@ -135,7 +146,8 @@ def test_rpc_checks_both_families_and_records_before_signal(tmp_path, monkeypatc
     def docker(args):
         if args == ['inspect', EDITOR]:
             return SimpleNamespace(stdout=json.dumps([{
-                'Id': EDITOR, 'State': {'Status': runtime.state},
+                'Id': EDITOR, 'State': dict(Status=runtime.state, Running=runtime.state == 'running',
+                                           Error='', ExitCode=0, OOMKilled=False),
                 'HostConfig': {'AutoRemove': False, 'RestartPolicy': {'Name': 'no'}},
             }]))
         if args[:3] == ['exec', EDITOR, '/bin/cat']:

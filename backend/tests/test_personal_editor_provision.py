@@ -215,8 +215,9 @@ class PersonalNetworkTests(unittest.TestCase):
         rt.host_runtime_root=Path('fixture-runtime')
         rt._run_command=Mock(return_value=SimpleNamespace(returncode=0))
         phc='$argon2id$v=19$m=32768,t=3,p=1$'+'A'*22+'$'+'B'*43
-        rt._activate_new_password(dict(self.req,member_id=2,editor_password={
-            'request_id':str(uuid4()),'version':1,'phc':phc}))
+        request = dict(self.req,member_id=2,editor_password={
+            'request_id':str(uuid4()),'version':1,'phc':phc})
+        rt._activate_new_password(request)
         command=rt._run_command.call_args.args[0]
         self.assertNotIn(phc,repr(command))
         self.assertEqual(command.count('-v'),1)
@@ -226,3 +227,30 @@ class PersonalNetworkTests(unittest.TestCase):
         self.assertEqual(command[command.index('--network')+1],'none')
         self.assertIn('hashed-password: '+phc+'\n',rt._run_command.call_args.kwargs['input'])
         self.assertNotIn('\npassword:',rt._run_command.call_args.kwargs['input'])
+        self.check_helper(command, '48m')
+        for code in (1, 137):
+            rt._run_command.return_value.returncode = code
+            with self.assertRaises(ProviderUnavailable):
+                rt._activate_new_password(request)
+        self.assertEqual(rt._run_command.call_count, 3)
+
+    def check_helper(self, command, limit):
+        self.assertIn('--rm', command)
+        for option in ('--memory', '--memory-swap'):
+            self.assertEqual(command.count(option), 1)
+            self.assertEqual(command[command.index(option)+1], limit)
+
+    def test_both_dirs_helper_is_bounded_and_fails_closed(self):
+        rt = object.__new__(DockerRuntimeExecutor)
+        rt.runtime_root, rt.collector_root = Mock(), Mock()
+        rt.host_runtime_root, rt.host_collector_root = Path('runtime'), Path('collector')
+        rt.rootless_helper_image = 'fixture'
+        rt._run_command = Mock(return_value=SimpleNamespace(returncode=0))
+        args = (self.ws, 2502, '', Path('workspaces'), {'fixture': True})
+        rt._prepare_rootless_both_dirs(*args)
+        self.check_helper(rt._run_command.call_args.args[0], '64m')
+        for code in (1, 137):
+            rt._run_command.return_value.returncode = code
+            with self.assertRaises(ProviderUnavailable):
+                rt._prepare_rootless_both_dirs(*args)
+        self.assertEqual(rt._run_command.call_count, 3)

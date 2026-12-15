@@ -174,6 +174,29 @@ class TeamLeaveTests(unittest.TestCase):
         self.assertEqual(self.call("leave", 1, body=req).status_code, 409)
         self.assertEqual(self.call("leave", 2, body=dict(req, confirm_delete=True)).status_code, 409)
 
+    def test_confirmed_suspension_permits_last_member_cleanup(self):
+        workspace, basis, request = (str(uuid4()) for _ in range(3))
+        now = datetime.utcnow()
+        with Session(self.engine) as db, db.begin():
+            db.add(models.WorkBasis(id=basis, workspace_id=workspace, source_generation=1,
+                member_id=2, team_id=2, project_id=2, task_id=2, folder_path="assignments/task-2",
+                binding_version="initial", base_commit="a"*40, policy_version=1, state="ACTIVE", created_at=now))
+            db.flush()
+            db.add(models.WorkWorkspaceRevision(workspace_id=workspace, generation=1))
+            db.add(models.WorkEnvironmentOperation(id=str(uuid4()), request_id=request, member_id=2,
+                team_id=2, project_id=2, task_id=2, result_basis_id=basis, state="CONFIRMED"))
+            db.add(models.WorkWorkspaceProvisioning(workspace_id=workspace, basis_id=basis,
+                member_id=2, team_id=2, project_id=2, task_id=2, source_generation=1,
+                state="READY", reservation_held=False, created_at=now, updated_at=now))
+            db.flush()
+            db.add(models.WorkEditorAvailability(operation_id=str(uuid4()), workspace_id=workspace,
+                basis_id=basis, generation=1, request_id=request, container_id="b"*64,
+                files="c"*64, state="SUSPENDED", release_on_suspend=True))
+        self.assertEqual(self.call("leave", 2, team=2, body=self.request(True)).status_code, 200)
+        with Session(self.engine) as db:
+            self.assertTrue(db.get(models.Team, 2).deleting)
+            self.assertFalse(db.get(models.WorkWorkspaceProvisioning, workspace).reservation_held)
+
     def test_last_member_needs_confirmation_and_closes_invite(self):
         self.assertEqual(self.call("leave", 2, team=2, body=self.request()).status_code, 409)
         req = self.request(confirm=True)

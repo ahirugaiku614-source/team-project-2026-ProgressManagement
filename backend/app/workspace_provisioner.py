@@ -4,13 +4,13 @@
 サーバー管理下のDBとランタイムドライバーのみを用いて冪等・安全に配備する。
 """
 from contextlib import contextmanager
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 from datetime import datetime
 import threading
 import os
 from uuid import UUID
 
-from sqlalchemy import inspect, text
+from sqlalchemy import inspect, literal, text
 from sqlalchemy.exc import IntegrityError
 
 from app import models
@@ -51,8 +51,12 @@ class ProvisioningPolicy:
     collector_cpus: float = 1.0
     collector_memory_mb: int = 192
     collector_pids_limit: int = 32
+    max_retained: int | None = field(default_factory=lambda: int(os.environ['EDITOR_MAX_RETAINED'])
+                                     if 'EDITOR_MAX_RETAINED' in os.environ else None)
 
     def __post_init__(self):
+        if self.max_retained is not None and not 1 <= self.max_retained <= 128:
+            raise ValueError('Invalid retained environment capacity')
         if not (1 <= self.max_per_member <= 16) or not (self.max_per_member <= self.max_total <= 128):
             raise ValueError('Invalid provisioning capacity policy')
         if not (0.25 <= self.editor_cpus <= 8.0) or not (256 <= self.editor_memory_mb <= 8192):
@@ -122,6 +126,7 @@ def _public_status(row, basis, *, gateway_enabled=False):
         }
     ready = (
         row.state == 'READY'
+        and row.reservation_held
         and basis.state == 'ACTIVE'
         and bool(gateway_enabled)
         and row.editor_route_path == f'/code-server/{basis.workspace_id}/'
@@ -222,6 +227,8 @@ class WorkspaceProvisioner:
         return replace(spec,credential=PersonalCredential(op.request_id,version,phc))
 
     def _recover_provisioning(self, db, row, basis):
+        if row.failure_code == 'PROVISIONING_RESULT_UNKNOWN':
+            return
         if basis is None or basis.state != 'ACTIVE' or row.basis_id != basis.id:
             return
         if os.environ.get('EDITOR_PASSWORD_KEY_FILE') or enrolled(db,row.member_id):
@@ -264,9 +271,8 @@ class WorkspaceProvisioner:
             yield
         elif dialect == 'sqlite':
             with _SQLITE_RESERVATION_LOCK:
-                if db.in_transaction():
-                    db.commit()
-                db.execute(text('BEGIN IMMEDIATE'))
+                if not db.connection().connection.driver_connection.in_transaction:
+                    db.execute(text('BEGIN IMMEDIATE'))
                 yield
         else:
             yield
@@ -286,15 +292,42 @@ class WorkspaceProvisioner:
             return _public_status(row, basis, gateway_enabled=True)
         return None
 
-    def _check_capacity(self, db, member_id, *, excluding_workspace=None):
-        q_total = db.query(models.WorkWorkspaceProvisioning).filter(
-            models.WorkWorkspaceProvisioning.state.in_(_ACTIVE_PROVISION_STATES))
-        q_member = q_total.filter(models.WorkWorkspaceProvisioning.member_id == member_id)
+    def has_editor_capacity(self, db, member_id, *, excluding_workspace=None):
+        row = models.WorkWorkspaceProvisioning
+        active = db.query(row).filter(row.state.in_(_ACTIVE_PROVISION_STATES))
         if excluding_workspace is not None:
-            q_total = q_total.filter(models.WorkWorkspaceProvisioning.workspace_id != excluding_workspace)
-            q_member = q_member.filter(models.WorkWorkspaceProvisioning.workspace_id != excluding_workspace)
-        if q_member.count() >= self.policy.max_per_member or q_total.count() >= self.policy.max_total:
+            active = active.filter(row.workspace_id != excluding_workspace)
+        op = models.WorkEditorAvailability
+        released = db.query(op.operation_id).filter(
+            op.workspace_id == row.workspace_id, op.basis_id == row.basis_id,
+            op.generation == row.source_generation, op.release_on_suspend, op.state == 'SUSPENDED',
+        ).exists()
+        held = active.filter((row.state == 'PROVISIONING') | row.reservation_held | ~released)
+        return (held.count() < self.policy.max_total
+                and held.filter(row.member_id == member_id).count() < self.policy.max_per_member)
+
+    def _check_capacity(self, db, member_id, *, excluding_workspace=None):
+        if not self.has_editor_capacity(db, member_id, excluding_workspace=excluding_workspace):
             raise TaskReviewError('PROVISIONING_CAPACITY_EXCEEDED')
+        self.check_retained_capacity(db, excluding_workspace=excluding_workspace)
+
+    def check_retained_capacity(self, db, *, excluding_workspace=None):
+        # 配備前の作業基準、初期化中・結果不明も含め、単一スナップショットで数える。
+        basis, row, op = models.WorkBasis, models.WorkWorkspaceProvisioning, models.WorkEnvironmentOperation
+        retained = db.query(basis.workspace_id.label('ws')).union(db.query(row.workspace_id)).subquery()
+        workspaces = db.query(literal('workspace'), retained.c.ws)
+        if excluding_workspace is not None:
+            workspaces = workspaces.filter(retained.c.ws != excluding_workspace)
+        # 基準保存後から準備確定までの間も、結果基準と照合できる環境は一度だけ数える。
+        recorded = db.query(basis.id).filter(
+            basis.id == op.result_basis_id, basis.base_commit == op.base_commit,
+            basis.member_id == op.member_id, basis.team_id == op.team_id,
+            basis.project_id == op.project_id, basis.task_id == op.task_id,
+        ).exists()
+        pending = db.query(literal('pending'), op.id).filter(
+            (op.state == 'PRE_RPC') | ((op.state == 'PROCESSING') & ~recorded))
+        if workspaces.union_all(pending).count() >= (self.policy.max_retained or self.policy.max_total):
+            raise TaskReviewError('PROVISIONING_RETAINED_CAPACITY_EXCEEDED')
 
     def provision(self, db, actor, basis, *, retry=False):
         if basis is None or basis.member_id != actor.id or basis.state != 'ACTIVE':
@@ -345,7 +378,7 @@ class WorkspaceProvisioner:
                 db.commit()
             else:
                 try:
-                    self._check_capacity(db, actor.id)
+                    self._check_capacity(db, actor.id, excluding_workspace=spec.workspace_id)
                 except Exception:
                     db.rollback()
                     raise
@@ -435,7 +468,10 @@ class WorkspaceProvisioner:
                 {'failure_code':'PROVISIONING_RESULT_UNKNOWN'},synchronize_session=False)
             ready=db.query(models.WorkWorkspaceProvisioning).filter_by(state='READY').all()
             count=0
+            from app.editor_availability import closed_editor_state
             for row in ready:
+                if not row.reservation_held or closed_editor_state(db, row.workspace_id) is not None:
+                    continue
                 basis=db.get(models.WorkBasis,row.basis_id)
                 if basis is not None and basis.state=='ACTIVE' and row.editor_upstream:
                     self._sync_routes(db,row.workspace_id,row.editor_upstream);count+=1
@@ -448,7 +484,7 @@ class WorkspaceProvisioner:
         )
         failed_count = 0
         for row in interrupted:
-            if self.asynchronous:
+            if self.asynchronous or row.failure_code == 'PROVISIONING_RESULT_UNKNOWN':
                 # 着手済み要求の成功/失敗は推測しない。管理workerが既存証拠を照会する。
                 continue
             row.state = 'FAILED'
@@ -464,6 +500,9 @@ class WorkspaceProvisioner:
         verify_fn = getattr(self.driver, 'verify_alive', None)
         alive_rows = []
         for row in ready_rows:
+            from app.editor_availability import closed_editor_state
+            if not row.reservation_held or closed_editor_state(db, row.workspace_id) is not None:
+                continue
             basis = db.get(models.WorkBasis, row.basis_id)
             if basis is None or basis.state != 'ACTIVE':
                 continue
@@ -491,6 +530,9 @@ class WorkspaceProvisioner:
             self._recover_provisioning(db, row, basis)
             row = db.get(models.WorkWorkspaceProvisioning, row.workspace_id, populate_existing=True)
         result = _public_status(row, basis, gateway_enabled=gateway_enabled)
+        if row is not None and row.state == 'READY' and not row.reservation_held:
+            result.update(auto_connect_ready=False, editor_path=None,
+                          resume_capacity=self.has_editor_capacity(db, row.member_id))
         if row is not None and row.state == 'READY' and (os.environ.get('EDITOR_PASSWORD_KEY_FILE') or enrolled(db,basis.member_id)):
             from app.editor_password_store import application_state
             result['editor_password_application'] = application_state(

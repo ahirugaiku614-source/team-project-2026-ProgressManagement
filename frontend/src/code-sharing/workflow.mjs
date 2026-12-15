@@ -17,6 +17,9 @@ const availabilityLabels = {
 export const editorUnavailable = s => Boolean(s.environment?.editor_availability)
 
 export function provisioningStatusLabel(s) {
+  if (s.environment?.editor_availability === 'SUSPENDED' && typeof s.environment.resume_capacity === 'boolean') {
+    return s.environment.resume_capacity ? '休止中（再開可能）' : '休止中（空き枠不足のため再開保留）'
+  }
   if (editorUnavailable(s)) return availabilityLabels[s.environment.editor_availability] || '接続状態を確認中'
   if (s.environment?.provisioning_reason === 'PROVISIONING_RESULT_UNKNOWN') return '結果を確認中'
   if ((s.busy && ['ENVIRONMENT', 'PROVISION'].includes(s.operation))
