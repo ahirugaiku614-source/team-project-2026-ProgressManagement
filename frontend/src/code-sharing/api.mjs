@@ -4,6 +4,7 @@ export class ApiError extends Error {
 }
 
 export const explanations = {
+  PROVISIONING_RETAINED_CAPACITY_EXCEEDED: '休止中を含む作業環境の保持上限に達しました。管理者に確認してください。',
   SYNTHETIC_AUTH_REQUIRED: '合成環境のログイン期限または失効状態を確認してください。ログインし直す必要があります。',
   SYNTHETIC_AUTH_UNAVAILABLE: '合成認証の台帳またはDBを確認できません。変更操作を止め、管理者へ確認してください。',
   ENVIRONMENT_REQUEST_REQUIRED: '「作業環境を準備」から操作してください。準備操作IDを記録してから開始します。',

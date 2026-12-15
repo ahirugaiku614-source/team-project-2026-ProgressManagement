@@ -36,13 +36,32 @@ def await_quiescent(probe, timeout):
     return True
 
 
+def clean_exit(state):
+    return (state['Status'] == 'exited' and state['Running'] is False
+            and state['ExitCode'] == 0 and state['OOMKilled'] is False and state['Error'] == '')
+
+
+def measure_saved_files(runtime, req):
+    uid = runtime._member_uid(req["member_id"])
+    workspace = str(UUID(req["workspace_id"]))
+    _, host_root = runtime._member_workspaces_roots(req["member_id"])
+    image = runtime.settings.get("editor_availability_probe_image", "")
+    require(re.fullmatch("sha256:[0-9a-f]{64}", image))
+    source = str(host_root / ("w-" + workspace))
+    require(source.startswith("/") and not any(c in source for c in "\n\r,"))
+    result = runtime._run_docker([
+        "run", "--rm", "--pull", "never", "--network", "none", "--read-only", "--cap-drop", "ALL",
+        "--security-opt", "no-new-privileges:true", "--pids-limit", "16", "--memory", "64m",
+        "--user", f"{uid}:{uid}", "--mount", f"type=bind,src={source},dst=/data,readonly",
+        "--entrypoint", "python", image, "-IB", "-c", FILES,
+    ])
+    return result.stdout.strip()
+
+
 def from_rpc(runtime, req):
     """Execute an authenticated management request with runtime-side probes."""
     pins = req["availability"]
     container_id = pins["container_id"]
-    uid = runtime._member_uid(req["member_id"])
-    workspace = str(UUID(req["workspace_id"]))
-    _, host_root = runtime._member_workspaces_roots(req["member_id"])
 
     def connections_closed():
         rows = json.loads(runtime._run_docker(["inspect", container_id]).stdout)
@@ -61,24 +80,11 @@ def from_rpc(runtime, req):
                     return False
         return True
 
-    def measure():
-        image = runtime.settings.get("editor_availability_probe_image", "")
-        require(re.fullmatch("sha256:[0-9a-f]{64}", image))
-        source = str(host_root / ("w-" + workspace))
-        require(source.startswith("/") and not any(c in source for c in "\n\r,"))
-        result = runtime._run_docker([
-            "run", "--rm", "--pull", "never", "--network", "none", "--read-only", "--cap-drop", "ALL",
-            "--security-opt", "no-new-privileges:true", "--pids-limit", "16", "--memory", "64m",
-            "--user", f"{uid}:{uid}", "--mount", f"type=bind,src={source},dst=/data,readonly",
-            "--entrypoint", "python", image, "-IB", "-c", FILES,
-        ])
-        return result.stdout.strip()
-
     return transition(runtime, req, action=req["operation"].removeprefix("AVAILABILITY_").lower(),
                       request_id=req["request_id"], operation_id=pins["operation_id"],
                       container_id=container_id, files=pins["files"],
                       assert_quiescent=lambda: await_quiescent(connections_closed, runtime._remaining(3)),
-                      measure_files=measure)
+                      measure_files=lambda: measure_saved_files(runtime, req))
 
 
 def transition(runtime, req, *, action, operation_id, container_id, files, request_id=None,
@@ -141,6 +147,8 @@ def transition(runtime, req, *, action, operation_id, container_id, files, reque
             require(len(rows) == 1 and rows[0]["Id"] == container_id)
             state = rows[0]["State"]["Status"]
             require(state in {"running", "exited"})
+            if state == "exited":
+                require(clean_exit(rows[0]["State"]))
             return state
 
         state = editor_state()

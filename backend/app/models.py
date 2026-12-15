@@ -631,6 +631,7 @@ class WorkWorkspaceProvisioning(Base):
     __table_args__ = (
         CheckConstraint("state IN ('PROVISIONING', 'READY', 'FAILED', 'RETIRED')",
                         name='ck_workspace_provisioning_state'),
+        CheckConstraint("reservation_held OR state = 'READY'", name='ck_editor_reservation_state'),
         CheckConstraint('source_generation > 0', name='ck_workspace_provisioning_generation'),
         {'info': {'requires_explicit_migration': True}},
     )
@@ -651,6 +652,7 @@ class WorkWorkspaceProvisioning(Base):
     updated_at = Column(DateTime, nullable=False)
     ready_at = Column(DateTime, nullable=True)
     retired_at = Column(DateTime, nullable=True)
+    reservation_held = Column(Boolean, nullable=False, default=True, server_default=text('true'))
 
 
 class WorkEditorAvailability(Base):
@@ -664,6 +666,7 @@ class WorkEditorAvailability(Base):
     operation_id = Column(String(36), primary_key=True)
     workspace_id = Column(String(36), ForeignKey('work_workspace_provisionings.workspace_id', ondelete='CASCADE'),
                           nullable=False)
+    release_on_suspend = Column(Boolean, nullable=False, default=False, server_default=text('false'))
     basis_id = Column(String(36), nullable=False)
     generation = Column(Integer, nullable=False)
     request_id = Column(String(36), nullable=False)

@@ -4,6 +4,7 @@
 管理者が接続する独立したauthorityからだけ取得する。Linuxでの実証前に
 環境変数やHTTP入力を根拠として検証器を有効化する機能は持たない。
 """
+from contextlib import nullcontext
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 import hashlib
@@ -535,11 +536,17 @@ class WorkEnvironment:
             member_id=actor.id, team_id=team, project_id=project, task_id=task,
             previous_basis_id=previous, editing_session_id=session_id,
             state='PRE_RPC' if previous is None else 'PROCESSING')
-        db.add(operation)
-        try:db.commit()
-        except IntegrityError:
-            db.rollback()
-            raise TaskReviewError('ENVIRONMENT_REQUEST_CONFLICT') from None
+        from app.workspace_provisioner import WorkspaceProvisioner
+        managed = isinstance(self.provisioner, WorkspaceProvisioner)
+        with self.provisioner._capacity_reservation_lock(db) if managed else nullcontext():
+            if managed:
+                self.provisioner.check_retained_capacity(db)
+            db.add(operation)
+            try:
+                db.commit()
+            except IntegrityError:
+                db.rollback()
+                raise TaskReviewError('ENVIRONMENT_REQUEST_CONFLICT') from None
         return self._complete_preparation(actor, operation, old)
 
     def resume_initial_preparation(self, actor, team, project, task, request_id):

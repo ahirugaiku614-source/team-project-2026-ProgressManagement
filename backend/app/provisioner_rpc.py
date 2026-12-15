@@ -149,6 +149,9 @@ def validate_provision_request(request, now):
         validate_availability(request.get('availability'))
     if request.get('operation') in CLEANUP_OPS:
         fields.update(('operation_id', 'request_id'))
+        if 'suspension' in request:
+            fields.add('suspension')
+            validate_availability(request['suspension'])
         uuid_text(request.get('operation_id'))
         uuid_text(request.get('request_id'))
         if request['operation'] != 'CLEANUP_INSPECT':
@@ -230,6 +233,8 @@ class ProvisionerRPCServer:
         op = req['operation']
         if op in CLEANUP_OPS:
             payload = self.executor.team_cleanup(req)
+            if 'suspension' in req:
+                payload['suspension'] = req['suspension']
             payload.update({k: req[k] for k in ('workspace_id', 'basis_id', 'team_id', 'project_id',
                                                   'task_id', 'member_id', 'source_generation', 'request_id', 'operation_id')})
         elif op in ROLLOUT_OPS:
@@ -373,12 +378,15 @@ class RemoteProvisionerDriver:
                            spec.team_id, spec.project_id, spec.task_id, spec.source_generation)
         return reply.get('supported') is True
 
-    def team_cleanup(self, spec, request_id, operation_id, action, pins=None):
+    def team_cleanup(self, spec, request_id, operation_id, action, pins=None, *, suspension=None):
         operation = 'CLEANUP_' + action
         if operation not in CLEANUP_OPS:
             reject()
         uuid_text(operation_id)
         cleanup = {'operation_id': operation_id}
+        if suspension is not None:
+            validate_availability(suspension)
+            cleanup['suspension'] = suspension
         if action != 'INSPECT':
             validate_cleanup_pins(pins)
             cleanup['pins'] = pins
@@ -390,6 +398,9 @@ class RemoteProvisionerDriver:
                 or reply.get('state') not in ('MISSING', 'PREPARED', 'IN_PROGRESS', 'UNKNOWN', 'COMPLETE')):
             reject()
         validate_cleanup_pins(reply.get('pins'))
+        if (reply.get('suspension') != suspension
+                or suspension is not None and reply['pins']['editor_id'] != suspension['container_id']):
+            reject()
         if pins is not None and reply['pins'] != pins:
             reject()
         return {'state': reply['state'], 'pins': reply['pins']}

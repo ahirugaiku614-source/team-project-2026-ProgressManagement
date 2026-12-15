@@ -22,9 +22,6 @@ def _inventory(db, team):
     rows = {r.workspace_id: r for r in db.query(m.WorkWorkspaceProvisioning).filter_by(team_id=team)}
     operations = db.query(m.WorkEnvironmentOperation).filter_by(team_id=team).all()
     if (any(o.state != 'CONFIRMED' for o in operations)
-            or db.query(m.WorkEditorAvailability.operation_id).filter(
-                m.WorkEditorAvailability.workspace_id.in_(rows),
-                m.WorkEditorAvailability.state != 'RESUMED').first()
             or db.query(m.TaskSubmission).filter_by(team_id=team, state='PROCESSING').first()
             or db.query(m.ChangeRequestIntegration).filter(
                 m.ChangeRequestIntegration.project_id.in_(projects),
@@ -51,6 +48,19 @@ def _inventory(db, team):
             raise CleanupPending()
         binding = {k: getattr(row, k) for k in fields}
         binding.update(basis_id=basis.id, request_id=matches[0].request_id)
+        pending = db.query(m.WorkEditorAvailability).filter(
+            m.WorkEditorAvailability.workspace_id == row.workspace_id,
+            m.WorkEditorAvailability.state != 'RESUMED').limit(2).all()
+        if pending:
+            op = pending[0]
+            if (len(pending) != 1 or op.state != 'SUSPENDED' or row.state != 'READY'
+                    or row.failure_code is not None or row.reservation_held == op.release_on_suspend
+                    or (op.basis_id, op.generation, op.request_id) !=
+                       (basis.id, basis.source_generation, binding['request_id'])):
+                raise CleanupPending()
+            binding['suspension'] = dict(operation_id=op.operation_id, container_id=op.container_id, files=op.files)
+        elif not row.reservation_held:
+            raise CleanupPending()
         slot = db.query(m.EditorPasswordSlot).filter_by(workspace_id=row.workspace_id).one_or_none()
         if slot:
             if ((slot.user_id, slot.generation, slot.request_id) !=
@@ -90,7 +100,8 @@ def _workspace_step(db, asset, provisioner):
         spec = replace(spec, credential=PersonalCredential(b['request_id'], b['version']))
 
     def rpc(action):
-        return provisioner.driver.team_cleanup(spec, b['request_id'], asset.id, action, pins=asset.pins)
+        options = {'suspension': b['suspension']} if 'suspension' in b else {}
+        return provisioner.driver.team_cleanup(spec, b['request_id'], asset.id, action, pins=asset.pins, **options)
 
     if asset.state == 'NEW':
         reply = rpc('INSPECT')

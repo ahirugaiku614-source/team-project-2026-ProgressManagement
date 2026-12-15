@@ -102,6 +102,44 @@ class TeamCleanupTests(unittest.TestCase):
         with self.assertRaises(CleanupPending):
             cleanup_readiness_basis(self.db, row, asset.id, request)
 
+    def test_confirmed_suspension_can_be_deleted_without_reacquiring(self):
+        self.workspace('READY')
+        row = self.db.query(m.WorkWorkspaceProvisioning).one()
+        row.reservation_held = False
+        pins = dict(operation_id=str(uuid4()), container_id='a'*64, files='b'*64)
+        op = m.WorkEditorAvailability(**pins, workspace_id=row.workspace_id, basis_id=row.basis_id,
+            request_id=self.db.query(m.WorkEnvironmentOperation).one().request_id,
+            generation=1, release_on_suspend=True, state='SUSPENDED')
+        self.db.add(op)
+        self.db.commit()
+        driver = Mock()
+        driver.team_cleanup.side_effect = [
+            {'state':'PREPARED', 'pins':{'editor_id':pins['container_id']}}, {'state':'COMPLETE'}]
+        provisioner = SimpleNamespace(driver=driver, _build_spec=lambda b: b)
+        for _ in range(8):
+            if not self.step(provisioner):
+                break
+        self.assertIsNone(self.db.get(m.Team, 1))
+        self.assertEqual(self.db.query(m.WorkWorkspaceProvisioning).count(), 0)
+        self.assertEqual(self.db.query(m.WorkEditorAvailability).count(), 0)
+        calls = driver.team_cleanup.call_args_list
+        self.assertEqual([c.args[3] for c in calls], ['INSPECT','APPLY'])
+        self.assertTrue(all(c.kwargs['suspension'] == pins for c in calls))
+        driver.editor_availability.assert_not_called()
+
+    def test_unconfirmed_availability_cannot_enter_cleanup(self):
+        self.workspace('READY')
+        row = self.db.query(m.WorkWorkspaceProvisioning).one()
+        op = m.WorkEditorAvailability(operation_id=str(uuid4()), workspace_id=row.workspace_id,
+            basis_id=row.basis_id, request_id=self.db.query(m.WorkEnvironmentOperation).one().request_id,
+            generation=1, container_id='a'*64, files='b'*64)
+        self.db.add(op)
+        for state in ('SUSPENDING','RESUMING'):
+            op.state = state
+            self.db.commit()
+            self.assertFalse(self.step())
+            self.assertEqual(self.db.query(m.TeamCleanupAsset).count(), 0)
+
     def test_lost_response_queries_same_operation_before_finalizing(self):
         self.workspace("READY")
         driver = Mock()

@@ -701,7 +701,8 @@ class AutoWorkspaceProvisioningTests(unittest.TestCase):
 
                 # 1. メンバー別上限 (max_per_member=1, max_total=3): 同一メンバーへの同時要求は1件のみ許可
                 driver = SlowFakeDriver()
-                prov = WorkspaceProvisioner(driver, policy=ProvisioningPolicy(max_per_member=1, max_total=3))
+                # The fixture retains four independent workspaces while racing for three active slots.
+                prov = WorkspaceProvisioner(driver, policy=ProvisioningPolicy(max_per_member=1, max_total=3, max_retained=4))
 
                 def run_one(uid, bid, wait_for_first=False):
                     if wait_for_first:
@@ -730,7 +731,8 @@ class AutoWorkspaceProvisioningTests(unittest.TestCase):
 
                 # 2. 全体上限 (max_per_member=3, max_total=4): 別メンバーでも残り1枠を同時要求したら1件のみ許可
                 driver2 = SlowFakeDriver()
-                prov2 = WorkspaceProvisioner(driver2, policy=ProvisioningPolicy(max_per_member=3, max_total=4))
+                # Two more bases are seeded below, without taking additional active slots.
+                prov2 = WorkspaceProvisioner(driver2, policy=ProvisioningPolicy(max_per_member=3, max_total=4, max_retained=6))
                 driver2.release.set()
 
                 def run_prov2(uid, bid):

@@ -1,4 +1,4 @@
-"""Manage Editor availability without changing the provisioning reservation."""
+"""署名付きの停止確定と再開予約を配備台帳と同時に記録する。"""
 
 import argparse
 from dataclasses import replace
@@ -13,7 +13,7 @@ from app.provisioner_rpc import PersonalCredential
 from app.provisioning_jobs import _authorized, execution_lock
 from app.submissions import lock_target
 from app.team_leave import lock_team
-from app.workspace_provisioner import WorkspaceProvisioner
+from app.workspace_provisioner import ProvisioningPolicy, WorkspaceProvisioner
 
 
 class AvailabilityBlocked(Exception):
@@ -86,7 +86,23 @@ def operation_spec(db, driver, args, row, basis, action):
     return replace(spec, credential=PersonalCredential(args.request, deployment_version(db, slot)))
 
 
-def run(db, driver, action, args):
+def reserve_resume(db, provisioner, args):
+    with provisioner._capacity_reservation_lock(db):
+        row, basis = target(db, args)
+        op = operation(db, args)
+        check(op is not None and op.state == 'SUSPENDED')
+        check(row.reservation_held == (not op.release_on_suspend))
+        if not row.reservation_held and not provisioner.has_editor_capacity(db, row.member_id):
+            db.rollback()
+            return None
+        spec = operation_spec(db, provisioner.driver, args, row, basis, 'resume')
+        row.reservation_held = True
+        op.state = 'RESUMING'
+        db.commit()
+        return spec
+
+
+def run(db, driver, action, args, *, policy=None):
     check(action in ('suspend', 'resume', 'status'))
     check(all(re.fullmatch('[0-9a-f]{64}', field) for field in (args.container_id, args.files)))
     check(args.generation > 0)
@@ -99,36 +115,38 @@ def run(db, driver, action, args):
             if action == 'status':
                 return {'operation_id': args.operation_id, 'state': 'MISSING'}
             check(action == 'suspend' and args.quiescent and closed_editor_state(db, args.workspace) is None)
+            check(row.reservation_held)
             # Reject a preparing password change before closing the gate or revoking sessions.
             operation_spec(db, driver, args, row, basis, 'suspend')
             op = m.WorkEditorAvailability(operation_id=args.operation_id, workspace_id=args.workspace,
                 basis_id=args.basis, generation=args.generation, request_id=args.request,
-                container_id=args.container_id, files=args.files, state='SUSPENDING')
+                container_id=args.container_id, files=args.files, state='SUSPENDING', release_on_suspend=True)
             db.add(op)
             db.query(m.WorkEditingSession).filter_by(basis_id=basis.id, revoked_at=None).update(
                 {'revoked_at': datetime.utcnow()}, synchronize_session=False)
             rpc_action = 'suspend'
         elif op.state == 'SUSPENDED' and action == 'resume':
             check(args.quiescent)
-            operation_spec(db, driver, args, row, basis, 'resume')
-            op.state = 'RESUMING'
+            check(row.reservation_held or policy is not None)
+            spec = reserve_resume(db, WorkspaceProvisioner(driver, policy=policy), args)
+            if spec is None:
+                return {'operation_id': args.operation_id, 'state': 'SUSPENDED',
+                        'reason': 'PROVISIONING_CAPACITY_EXCEEDED'}
             rpc_action = 'resume'
         elif op.state in ('SUSPENDED', 'RESUMED'):
             return {'operation_id': args.operation_id, 'state': op.state}
-        db.commit()
-
-        # The gate and revocations must be visible before issuing any mutation.
-        # With a dispatched state already present, consult the signed journal only.
-        row, basis = target(db, args)
-        op = operation(db, args)
-        check(op is not None and op.state in ('SUSPENDING', 'RESUMING'))
-        spec = operation_spec(db, driver, args, row, basis, 'status')
-        # Signed Collector readiness may itself need a target read lock.
-        # Keep the execution lock and durable closed gate, and release SQL row locks.
-        db.commit()
+        # Resume validates its entire request before committing the reservation.
+        # After that boundary even a missing reply must retain the slot.
+        if rpc_action != 'resume':
+            db.commit()
+            row, basis = target(db, args)
+            op = operation(db, args)
+            check(row.reservation_held and op is not None and op.state in ('SUSPENDING', 'RESUMING'))
+            spec = operation_spec(db, driver, args, row, basis, 'status')
+            db.commit()
         reply = driver.editor_availability(spec, args.request, args.operation_id, rpc_action,
                                            container_id=args.container_id, files=args.files)
-        target(db, args)
+        row, _ = target(db, args)
         op = operation(db, args)
         check(op is not None and op.state in ('SUSPENDING', 'RESUMING'))
         if (op.state == 'SUSPENDING' and action == 'suspend' and rpc_action == 'status'
@@ -139,10 +157,13 @@ def run(db, driver, action, args):
             db.commit()
             reply = driver.editor_availability(spec, args.request, args.operation_id, 'suspend',
                                                container_id=args.container_id, files=args.files)
-            target(db, args)
+            row, _ = target(db, args)
             op = operation(db, args)
             check(op is not None and op.state == 'SUSPENDING')
         if op.state == 'SUSPENDING' and reply == 'SUSPENDED':
+            check(row.reservation_held)
+            if op.release_on_suspend:
+                row.reservation_held = False
             op.state = 'SUSPENDED'
         elif op.state == 'RESUMING' and reply == 'RESUMED':
             op.state = 'RESUMED'
@@ -173,7 +194,12 @@ def main():
         settings = json.loads(private_bytes(args.settings, 65536))
         driver = build_remote_provisioner_driver(settings['provisioner'], enabled=True)
         with SessionLocal() as db:
-            print(json.dumps(run(db, driver, args.action, args)))
+            config = settings['provisioner']
+            policy = None
+            if 'max_total' in config and 'max_per_member' in config:
+                policy = ProvisioningPolicy(max_total=int(config['max_total']),
+                                            max_per_member=int(config['max_per_member']))
+            print(json.dumps(run(db, driver, args.action, args, policy=policy)))
         return 0
     except Exception:
         print('Editor availability unconfirmed; use status with the original operation ID')
