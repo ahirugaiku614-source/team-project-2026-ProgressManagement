@@ -89,21 +89,26 @@ class UDSServer:
         except Exception:
             reject()  # 本文・鍵・パス・生例外は出力しない。
 
-    def serve_once(self):
+    def serve_once(self, stop_requested=None):
         if self.listener is None: reject()
         socket_parent(self.endpoint)
         s=os.lstat(self.endpoint)
         if (s.st_dev,s.st_ino)!=self.identity or not stat.S_ISSOCK(s.st_mode) or s.st_uid!=os.geteuid() or s.st_mode & 0o007: reject()
         connection,_=self.listener.accept()
-        with connection: self.process_connection(connection)
+        with connection:
+            if stop_requested is not None and stop_requested(): return
+            self.process_connection(connection)
 
-    def serve(self, stop_requested):
+    def serve(self, stop_requested, *, interruptible_accept=False):
         # 明示bootstrapが渡した終了条件だけを見る。シグナルや他サービスを操作しない。
         from app.submission_provider import ProviderUnavailable
         self.start()
         try:
+            # 待受だけを短周期にし、受付済みの処理期限・認可期限は変更しない。
+            if interruptible_accept:
+                self.listener.settimeout(min(0.5, self.timeout))
             while not stop_requested():
-                try:self.serve_once()
+                try:self.serve_once(stop_requested if interruptible_accept else None)
                 except socket.timeout:continue
                 except ProviderUnavailable:continue
         finally:self.close()
