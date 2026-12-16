@@ -8,7 +8,7 @@ import re
 import time
 from uuid import uuid4
 
-from app.submission_rpc import pack,unpack,canonical,target_from,uuid_text,reject,RPCKeys
+from app.submission_rpc import pack,unpack,canonical,target_from,uuid_text,reject,RPCKeys,strict_json
 from app.review_git import valid_path
 from app.workspace_scope import WorkspaceInitialization
 from app.managed_process import ManagedProcess
@@ -43,6 +43,16 @@ def decode_snapshot(files):
     return result
 
 
+def initialization_input(payload, version):
+    if version == 1:
+        return decode_snapshot(payload), None
+    if (version != 2 or not isinstance(payload, dict) or set(payload) != {'snapshot', 'baseline_digest'}
+            or not isinstance(payload['baseline_digest'], str)
+            or not re.fullmatch('[0-9a-f]{64}', payload['baseline_digest'])):
+        reject()
+    return decode_snapshot(payload['snapshot']), payload['baseline_digest']
+
+
 def fingerprint(request):
     return hashlib.sha256(canonical({k:v for k,v in request.items() if k not in
         ('issued_at','expires_at','nonce','authorization','operation')})).hexdigest()
@@ -62,7 +72,9 @@ def validate_manifest(files):
 def validate(request,now):
     if not isinstance(request,dict) or set(request)!={'version','operation','target','basis_id','request_id',
             'base_commit','generation','files','proof','issued_at','expires_at','nonce','authorization'}:reject()
-    if type(request['version']) is not int or request['version']!=1 or request['operation'] not in ('INITIALIZE','VERIFY','UNCHANGED','LOOKUP'):reject()
+    if type(request['version']) is not int:reject()
+    if request['operation'] not in {1: ('INITIALIZE','VERIFY','UNCHANGED','LOOKUP'),
+                                    2: ('INITIALIZE','SAVED')}.get(request['version'], ()):reject()
     target_from(request['target'])
     for name in ('basis_id','request_id','nonce'):uuid_text(request[name])
     if (type(request['generation']) is not int or request['generation']!=1
@@ -71,7 +83,7 @@ def validate(request,now):
             or not request['issued_at']<=now<request['expires_at']<=request['issued_at']+20):reject()
     if request['operation']=='INITIALIZE':
         if request['proof'] is not None:reject()
-        decode_snapshot(request['files'])
+        initialization_input(request['files'], request['version'])
     elif request['operation']=='UNCHANGED':
         if request['files'] is not None:validate_manifest(request['files'])
     elif request['files'] is not None:reject()
@@ -95,6 +107,28 @@ class WorkspaceAuthorizationIssuer:
                 task_id=target.task_id,result_basis_id=request['basis_id']).first()
             if op is None or op.state not in ('PROCESSING','CONFIRMED') or op.base_commit!=request['base_commit']:reject()
             if request['operation']=='INITIALIZE' and op.state!='PROCESSING':reject()
+            if request['operation']=='INITIALIZE' and bool(op.handoff_record) != (request['version'] == 2):reject()
+            if request['version'] == 2:
+                from app.work_environment import SnapshotEditingSessions
+                from app.saved_work_handoff import _manifest
+                from app.task_review import digest
+                if not op.previous_basis_id or not op.editing_session_id or op.previous_basis_id == op.result_basis_id:
+                    reject()
+                old = self.db.get(models.WorkBasis, op.previous_basis_id, populate_existing=True)
+                if old is None:
+                    reject()
+                record = strict_json(op.handoff_record.encode())
+                token = record.pop('digest', None)
+                files, baseline = initialization_input(request['files'], 2)
+                if (token != digest(record) or record.get('head') != op.base_commit
+                        or record.get('basis') != old.id or record.get('workspace') != old.workspace_id
+                        or record.get('generation') != old.source_generation
+                        or record.get('baseline') != baseline or record.get('result') != digest(_manifest(files))):
+                    reject()
+                session = SnapshotEditingSessions(self.db).verify(
+                    target, op.editing_session_id, old.source_generation, prelocked_target=target)
+                if (session.basis_id, session.workspace_id) != (old.id, old.workspace_id):
+                    reject()
         else:
             basis=self.db.get(models.WorkBasis,request['basis_id'],populate_existing=True)
             proof=request['proof']
@@ -108,6 +142,11 @@ class WorkspaceAuthorizationIssuer:
                     or basis.base_commit!=request['base_commit'] or basis.source_generation!=request['generation']
                     or (basis.team_id,basis.project_id,basis.task_id,basis.folder_path)!=(target.team_id,target.project_id,target.task_id,target.folder_path)
                     or proof!=asdict(WorkspaceInitialization(basis.id,target,basis.base_commit,basis.workspace_id,basis.source_generation))):reject()
+            if request['operation'] == 'SAVED':
+                from app.work_environment import SnapshotEditingSessions
+                session = SnapshotEditingSessions(self.db).verify(
+                    target, request['request_id'], basis.source_generation, prelocked_target=target)
+                if (session.basis_id, session.workspace_id) != (basis.id, basis.workspace_id):reject()
         return authorization_signature(self.key,request)
 
 
@@ -143,6 +182,8 @@ class WorkspaceRPCServer:
         job={'action':action,'root':self.root,'owner_uid':self.uid,'owner_gid':self.gid,
              'target':asdict(req_target),'parent_pid':os.getpid(),'basis_id':request['basis_id'],
              'base_commit':request['base_commit'],'files':request['files'] if action in ('INITIALIZE','UNCHANGED') else None,'proof':proof}
+        if action == 'INITIALIZE' and request['version'] == 2:
+            job['version'] = 2
         return self.runner.run(job)
 
     def check_proof(self,request,proof):
@@ -184,10 +225,12 @@ class WorkspaceRPCServer:
             else:
                 proof=row['proof'];self.check_proof(request,proof)
                 if action!='LOOKUP' and request['proof']!=proof:reject()
-                checked=self.run(request,'UNCHANGED' if action=='UNCHANGED' else 'VERIFY',proof)
+                checked=self.run(request,action if action in ('UNCHANGED','SAVED') else 'VERIFY',proof)
                 if action=='LOOKUP' and checked.get('verified') is not True:reject()
                 result={'state':'COMPLETE','proof':proof,'verified':checked.get('verified',False),
                         'unchanged':checked.get('unchanged',False)}
+                if action == 'SAVED' and result['verified'] is True:
+                    result['files'] = checked['files']
         validate(request,int(self.clock()))
         return pack({'binding':hashlib.sha256(canonical(request)).hexdigest(),'result':result},
                     self.keys.response_key,RESPONSE_DOMAIN,MAX_FRAME)
@@ -200,10 +243,10 @@ class RemoteWorkspaces:
         self.member_id,self.project_id,self.dynamic_targets=member_id,project_id,bool(dynamic_targets)
         self.collection_verifier,self.clock=collection_verifier,clock
 
-    def call(self,target,base,basis,operation,request_id,files=None,proof=None):
+    def call(self,target,base,basis,operation,request_id,files=None,proof=None,*,version=1):
         if target.student_id!=self.member_id or (not self.dynamic_targets and target.project_id!=self.project_id):reject()
         now=int(self.clock())
-        request={'version':1,'operation':operation,'target':asdict(target),'basis_id':basis,
+        request={'version':version,'operation':operation,'target':asdict(target),'basis_id':basis,
             'request_id':request_id,'base_commit':base,'generation':1,'files':files,'proof':proof,
             'issued_at':now,'expires_at':now+20,'nonce':str(uuid4()),'authorization':None}
         validate(request,now);request['authorization']=self.issuer.issue(request)
@@ -216,6 +259,32 @@ class RemoteWorkspaces:
 
     def initialize_for_request(self,target,base,basis,files,request_id):
         result=self.call(target,base,basis,'INITIALIZE',request_id,encode_snapshot(files))
+        return self._initialization_proof(result, target, base, basis)
+
+    def initialize_handoff(self, target, base, basis, files, request_id, baseline):
+        from app.workspace_files import manifest_digest
+        from app.task_review import eligible
+        prefix = target.folder_path + '/'
+        for path in files.keys() | baseline.keys():
+            if files.get(path) != baseline.get(path) and (
+                    not path.startswith(prefix) or not eligible(path[len(prefix):])):
+                reject()
+        manifest = {path: [mode, hashlib.sha256(body).hexdigest()] for path, (mode, body) in baseline.items()}
+        payload = {'snapshot': encode_snapshot(files), 'baseline_digest': manifest_digest(manifest)}
+        result = self.call(target, base, basis, 'INITIALIZE', request_id, payload, version=2)
+        return self._initialization_proof(result, target, base, basis)
+
+    def saved_snapshot(self, basis, session_id):
+        from app.submission_scope import SubmissionTarget
+        target = SubmissionTarget(basis.team_id, basis.project_id, basis.task_id, basis.member_id, basis.folder_path)
+        proof = WorkspaceInitialization(basis.id,target,basis.base_commit,basis.workspace_id,basis.source_generation)
+        result = self.call(target,basis.base_commit,basis.id,'SAVED',session_id,proof=asdict(proof),version=2)
+        if result.get('state') != 'COMPLETE' or result.get('verified') is not True or result.get('proof') != asdict(proof):
+            reject()
+        return decode_snapshot(result.get('files'))
+
+    @staticmethod
+    def _initialization_proof(result, target, base, basis):
         if result.get('state')!='COMPLETE':reject()
         p=result['proof'];proof=WorkspaceInitialization(**{**p,'target':target_from(p['target'])})
         if (proof.basis_id,proof.target,proof.base_commit,proof.source_generation)!=(basis,target,base,1):reject()

@@ -27,6 +27,10 @@ class NativeFixture:
     """OS境界だけを模擬。提出認可や署名、台帳・DB処理の許可モックではない。"""
     def __init__(self):self.initialized=[];self.proofs={};self.fail=False;self.exists=True
     def run(self,job):
+        if job['action']=='SAVED':
+            from app.workspace_rpc import encode_snapshot
+            return {'verified':self.proofs.get(job['basis_id'])==job['proof'],
+                    'files':encode_snapshot({'index.html':('100644', b'local')})}
         if job['action']=='INITIALIZE':
             self.initialized.append(job['basis_id'])
             if self.fail:raise WorkerUnknown('synthetic termination')
@@ -99,6 +103,46 @@ class WorkspaceRPCTests(unittest.TestCase):
     def test_repeated_http_request_does_not_initialize_again(self):
         key,response=self.prepare();again=self.request('POST','/environment',{'request_id':key})
         self.assertEqual(response.json(),again.json());self.assertEqual(len(self.native.initialized),1)
+
+    def test_handoff_lost_response_keeps_old_workspace_and_binds_baseline(self):
+        from app.work_environment import SnapshotEditingSessions
+        from app.workspace_rpc import initialization_input
+        from app.workspace_files import manifest_digest
+        _, response = self.prepare()
+        old = self.db.get(models.WorkBasis, response.json()['basis_id'])
+        sid = SnapshotEditingSessions(self.db).open(self.member, old)['session_id']
+        import json
+        from app.saved_work_handoff import _manifest
+        from app.task_review import digest
+        self.assertEqual(self.service.workspaces.saved_snapshot(old, sid), {'index.html':('100644', b'local')})
+        files = {old.folder_path + '/index.html': ('100644', b'local')}
+        record = dict(basis=old.id, workspace=old.workspace_id, generation=old.source_generation,
+                      head=self.base, baseline=manifest_digest({}), result=digest(_manifest(files)))
+        op = models.WorkEnvironmentOperation(id=str(uuid4()), request_id=str(uuid4()),
+            team_id=old.team_id, project_id=old.project_id, task_id=old.task_id, member_id=old.member_id,
+            previous_basis_id=old.id, editing_session_id=sid, state='PROCESSING',
+            base_commit=self.base, result_basis_id=str(uuid4()), handoff_record=json.dumps(dict(record, digest=digest(record))))
+        self.db.add(op)
+        self.db.commit()
+        init = self.service.workspaces.initialize_handoff
+        args = (self.target, self.base, op.result_basis_id)
+        with self.assertRaises(ProviderUnavailable):
+            init(*args, {'other/a': ('100644', b'x')}, op.request_id, {})
+        with self.assertRaises(ProviderUnavailable):
+            init(*args, {}, op.request_id, {})
+        self.transport.disconnect = True
+        with self.assertRaises(ConnectionError):
+            init(*args, files, op.request_id, {})
+        self.transport.disconnect = False
+        frame = unpack(self.frames[-1], self.keys.request_key, REQUEST_DOMAIN, MAX_FRAME)
+        self.assertEqual(initialization_input(frame['files'], frame['version']), (files, manifest_digest({})))
+        status = self.service.workspaces.lookup_operation(op, self.target)
+        self.assertEqual(status['state'], 'COMPLETE')
+        self.assertNotEqual(old.workspace_id, status['proof']['workspace_id'])
+        self.assertEqual(self.service.workspaces.lookup_operation(op, self.target)['proof'], status['proof'])
+        self.assertEqual(self.native.initialized, [old.id, op.result_basis_id])
+        self.assertEqual(old.state, 'ACTIVE')
+        self.assertEqual(op.state, 'PROCESSING')
 
     def test_response_loss_lookup_never_reinitializes_or_confirms_database(self):
         self.transport.disconnect=True;key,response=self.prepare();self.assertEqual(response.status_code,503)

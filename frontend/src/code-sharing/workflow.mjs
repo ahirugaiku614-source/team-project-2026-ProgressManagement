@@ -346,15 +346,28 @@ export function createWorkflow({ request, state = initialState(), storage = null
       if (s.environment?.provisioning_state === 'FAILED') return
     }
   }
-  async function sendEnvironment(record, e) {
+  function matchesHandoff(record, result) {
+    return !record.handoff || (result.request_id === record.request_id && result.outcome === 'RECORDED'
+      && result.previous_basis_id === record.previous_basis_id && result.basis_id !== record.previous_basis_id)
+  }
+  function handoffFailed(record, result) {
+    if (!record.handoff || result.state !== 'FAILED' || result.basis_id !== null
+        || !matchesHandoff(record, result)) return false
+    const k = key() + ':environment'
+    if (read(k)?.request_id === record.request_id) save(k, null)
+    s.error = '初期化前の再確認で引継ぎを中止しました。保存内容と接続状態を確認し、再度引継ぎを行ってください。'
+    return true
+  }
+  async function sendEnvironment(record, e, handoff = null) {
     const path = taskPath() + '/work-bases/environment', k = key() + ':environment'
     const previous = record.previous_basis_id
-    const session = previous ? (sessionSource ? await sessionSource() : managedSession) : null
+    const session = handoff ? handoff.session : previous ? (sessionSource ? await sessionSource() : managedSession) : null
     if (e !== epoch) return
     const result = await request(path, { method: 'POST', body: { request_id: record.request_id,
-      previous_basis_id: previous, session_id: session } })
+      previous_basis_id: previous, session_id: session, ...(handoff ? { handoff_digest: handoff.digest } : {}) } })
     if (e !== epoch) return
-    if (result.state !== 'CONFIRMED' || !uuid(result.basis_id)) {
+    if (handoffFailed(record, result)) return
+    if (result.state !== 'CONFIRMED' || !uuid(result.basis_id) || !matchesHandoff(record, result)) {
       s.error = '作業環境の準備結果が不明です。再実行せず結果を確認してください。'; return
     }
     save(k, null); s.environmentRetry = null; await refreshWork()
@@ -415,6 +428,39 @@ export function createWorkflow({ request, state = initialState(), storage = null
       await sendEnvironment(record, e)
     })
   }
+  async function handoffSaved() {
+    if (editorUnavailable(s) || !active() || !s.sessionConnected || s.journal?.pending || !requireCurrentSession()) return
+    const k = key() + ':environment', previous = s.basis.id
+    await mutate('HANDOFF', async e => {
+      if (read(k)) { s.error = '先に準備結果を確認してください。'; return }
+      const session = sessionSource ? await sessionSource() : managedSession
+      if (e !== epoch || !active() || previous !== s.basis.id) return
+      const preview = await request(taskPath() + '/work-bases/environment/handoff-preview', {
+        method: 'POST', body: { previous_basis_id: previous, session_id: session }
+      })
+      if (e !== epoch || !active() || previous !== s.basis.id) return
+      const labels = { add: '追加', update: '更新', delete: '削除' }
+      if (!/^[0-9a-f]{64}$/.test(preview?.handoff_digest) || !Array.isArray(preview.changes)
+          || !preview.changes.length || !preview.changes.every(c => Object.hasOwn(labels, c.action) && typeof c.path === 'string')) {
+        throw new ApiError(502, 'RESPONSE_INVALID')
+      }
+      const list = preview.changes.map(c => labels[c.action] + ' ' + c.path).join('\n')
+      if (!confirm('保存済みの変更を新しい環境に引き継ぎますか？\n未保存の編集は含みません。元の環境は保持します。\n' + list)) return
+      if (read(k) || !requireCurrentSession()) return
+      const record = { request_id: makeId(), previous_basis_id: previous, handoff: true }
+      save(k, record); s.environmentRetry = null
+      try {
+        await sendEnvironment(record, e, { session, digest: preview.handoff_digest })
+      } catch (error) {
+        if (error.status === 409 && ['HANDOFF_CHANGED', 'HANDOFF_CONFLICT', 'HANDOFF_NO_CHANGES',
+          'HANDOFF_NOT_INTEGRATED', 'PROVISIONING_RETAINED_CAPACITY_EXCEEDED', 'PROVISIONING_CAPACITY_EXCEEDED'].includes(error.code)) {
+          if (read(k)?.request_id === record.request_id) save(k, null)
+          throw error
+        }
+        if (e === epoch) s.error = '引継ぎ結果は未確定です。再送せず「準備結果を確認」を押してください。'
+      }
+    })
+  }
   async function checkEnvironment() {
     const record = read(key() + ':environment'), e = epoch
     s.environmentRetry = null
@@ -422,7 +468,8 @@ export function createWorkflow({ request, state = initialState(), storage = null
     try {
       const result = await get(taskPath() + '/work-bases/environment/requests/' + record.request_id)
       if (e !== epoch) return
-      if (result.state === 'CONFIRMED' && uuid(result.basis_id)) {
+      if (handoffFailed(record, result)) return
+      if (result.state === 'CONFIRMED' && uuid(result.basis_id) && matchesHandoff(record, result)) {
         save(key() + ':environment', null); await refreshWork()
       } else if (result.state === 'PROCESSING' && result.outcome === 'RECORDED'
           && result.request_id === record.request_id) {
@@ -443,6 +490,7 @@ export function createWorkflow({ request, state = initialState(), storage = null
             return
           }
         }
+        if (record.handoff) { s.error = '引継ぎ結果は未確定です。再送せず管理者に確認してください。'; return }
         s.environmentRetry = record
         s.error = '準備結果は未確定です。記録なしは未実行の証明になりません。同じIDでの再実行は明示操作が必要です。'
       } else s.error = '準備結果は未確定です。記録なしは未実行の証明になりません。管理者に確認してください。'
@@ -450,7 +498,7 @@ export function createWorkflow({ request, state = initialState(), storage = null
   }
   async function retryEnvironment() {
     const checked = s.environmentRetry, record = read(key() + ':environment')
-    if (s.busy || !checked || !record || checked.request_id !== record.request_id
+    if (s.busy || !checked || !record || record.handoff || checked.request_id !== record.request_id
         || checked.previous_basis_id !== record.previous_basis_id
         || !uuid(record.request_id)
         || (record.previous_basis_id !== null
@@ -664,7 +712,7 @@ export function createWorkflow({ request, state = initialState(), storage = null
   }
   function dispose() { reset() }
   return { state: s, bootstrap, selectTeam, selectProject, selectTask, refreshWork, loadReviews, openReview,
-    refreshEnvironment, connectSession, openEditor, ensureEditorConnection, prepareEnvironment, reprovisionEnvironment, checkEnvironment, retryEnvironment, checkConfirmation,
+    refreshEnvironment, connectSession, openEditor, ensureEditorConnection, prepareEnvironment, handoffSaved, reprovisionEnvironment, checkEnvironment, retryEnvironment, checkConfirmation,
     start, collect, checkResult, loadCandidates, confirmDeletions, preview, submit, reviewAction,
     invalidatePreview, canPreview, canSubmit, active, nextChange, dispose }
 }

@@ -21,6 +21,9 @@ def _inventory(db, team):
     bases = db.query(m.WorkBasis).filter_by(team_id=team).all()
     rows = {r.workspace_id: r for r in db.query(m.WorkWorkspaceProvisioning).filter_by(team_id=team)}
     operations = db.query(m.WorkEnvironmentOperation).filter_by(team_id=team).all()
+    # 初期化前に終了した引継ぎには削除対象の作業基準がない。
+    operations = [o for o in operations if not (
+        o.state == 'FAILED' and o.handoff_record and o.previous_basis_id and o.result_basis_id is None)]
     if (any(o.state != 'CONFIRMED' for o in operations)
             or db.query(m.TaskSubmission).filter_by(team_id=team, state='PROCESSING').first()
             or db.query(m.ChangeRequestIntegration).filter(

@@ -39,7 +39,7 @@ def execute(job):
     if sys.platform!='linux' or os.geteuid()==0:raise RuntimeError('Linux isolated worker required')
     from app.workspace_files import LinuxWorkspaces
     from app.workspace_scope import WorkspaceInitialization
-    from app.workspace_rpc import decode_snapshot
+    from app.workspace_rpc import initialization_input, encode_snapshot
     target=target_from(job['target']);root=job['root'];ops=CollectionOps();fd=os.open('/',os.O_RDONLY|os.O_DIRECTORY)
     try:
         from pathlib import PurePosixPath
@@ -67,8 +67,12 @@ def execute(job):
             return {'files':encode_files(collect_task(SimpleNamespace(target=target),bound,ReadonlyCollectionOps(fd)))}
         if action=='INITIALIZE':
             from dataclasses import asdict
-            return {'proof':asdict(adapter.initialize_from_snapshot(target,job['base_commit'],job['basis_id'],decode_snapshot(job['files'])))}
+            files, baseline = initialization_input(job['files'], job.get('version', 1))
+            return {'proof':asdict(adapter.initialize_from_snapshot(
+                target, job['base_commit'], job['basis_id'], files, baseline_digest=baseline))}
         proof=WorkspaceInitialization(**{**job['proof'],'target':target})
+        if action=='SAVED':
+            return {'verified': True, 'files': encode_snapshot(adapter.saved_snapshot(proof))}
         if action=='VERIFY':return {'verified':adapter.verify(proof)}
         if action=='UNCHANGED':
             basis=SimpleNamespace(id=proof.basis_id,workspace_id=proof.workspace_id,base_commit=proof.base_commit)

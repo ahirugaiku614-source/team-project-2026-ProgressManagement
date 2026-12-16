@@ -472,6 +472,8 @@ class WorkEnvironment:
         lock_target(db, actor, team, project, task)
         existing = db.query(models.WorkEnvironmentOperation).filter_by(member_id=actor.id, request_id=request_id).first()
         if existing:
+            if existing.handoff_record is not None:
+                raise TaskReviewError('ENVIRONMENT_REQUEST_CONFLICT')
             if (existing.team_id, existing.project_id, existing.task_id, existing.previous_basis_id, existing.editing_session_id) != (team, project, task, previous, session_id):
                 raise TaskReviewError('ENVIRONMENT_REQUEST_CONFLICT')
             result = self.operation_public(existing)
@@ -604,6 +606,10 @@ class WorkEnvironment:
             # 初期化が実行された可能性を隠さない。新ID発行・自動再実行はしない。
             db.rollback()
             raise ProviderUnavailable('Environment preparation outcome unknown') from None
+        return self.finish_preparation(actor, operation, basis)
+
+    def finish_preparation(self, actor, operation, basis):
+        db = self.service.db
         result = self.operation_public(operation)
         if getattr(self.provisioner, 'enabled', False):
             try:
@@ -627,6 +633,8 @@ class WorkEnvironment:
         target=lock_target(self.service.db,actor,row.team_id,row.project_id,row.task_id)
         if row.member_id!=actor.id:raise ProviderUnavailable('Environment lookup denied')
         result=self.operation_public(row)
+        if row.state == 'FAILED' and row.handoff_record and row.result_basis_id is None:
+            return result
         if row.state in ('PRE_RPC', 'PROCESSING'):
             # 未結合は管理DB側の段階を示す。初期化の未実行や再送の許可を意味しない。
             if row.result_basis_id and row.base_commit:

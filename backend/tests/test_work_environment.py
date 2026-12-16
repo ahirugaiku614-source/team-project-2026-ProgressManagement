@@ -263,6 +263,18 @@ class EnvironmentTests(unittest.TestCase):
         self.assertEqual(self.git.read_ref(('heads','main')),self.base)
 
     def test_two_members_collect_review_integrate_and_prepare_latest(self):
+        b, new_main = self._integrated_workspace()
+        from app.submission_targets import register_submission_target
+        task=models.Task(title='合成メンバーBのタスク',user_id=self.owner.id,team_id=self.team.id,assignee_id=self.owner.id)
+        self.db.add(task);self.db.commit()
+        register_submission_target(self.db,self.owner,team_id=self.team.id,project_id=self.project.id,
+            task_id=task.id,student_id=self.owner.id,folder_path='member-b')
+        self.db.commit()
+        other=self.service.start(self.owner,self.team.id,self.project.id,task.id)
+        self.assertEqual(other.base_commit,new_main);self.assertNotEqual(other.workspace_id,b.workspace_id)
+        self.assertEqual(self.git.basis_ref(b.id),self.base)
+
+    def _integrated_workspace(self):
         # 認可・HMAC・DB・Git変換・レビュー・統合は製品処理。OS境界だけを
         # portable adapterへ置き換え、実Linuxで成功したとは扱わない。
         from pathlib import Path
@@ -313,16 +325,77 @@ class EnvironmentTests(unittest.TestCase):
             self.assertEqual(integrated.status_code,200)
         self.assertEqual(integrated.json()['status'],'COMPLETED');self.assertEqual(calls,[1])
         new_main=self.git.read_ref(('heads','main'));self.assertNotEqual(new_main,self.base)
-        # Bの別タスクを登録し、共有コードの新しい基準から専用環境を準備する。
-        from app.submission_targets import register_submission_target
-        task=models.Task(title='合成メンバーBのタスク',user_id=self.owner.id,team_id=self.team.id,assignee_id=self.owner.id)
-        self.db.add(task);self.db.commit()
-        register_submission_target(self.db,self.owner,team_id=self.team.id,project_id=self.project.id,
-            task_id=task.id,student_id=self.owner.id,folder_path='member-b')
-        self.db.commit()
-        other=self.service.start(self.owner,self.team.id,self.project.id,task.id)
-        self.assertEqual(other.base_commit,new_main);self.assertNotEqual(other.workspace_id,b.workspace_id)
-        self.assertEqual(self.git.basis_ref(b.id),self.base)
+        return b, new_main
+
+    def test_saved_handoff_api(self):
+        from unittest.mock import Mock
+        import stage9_git_adapter as portable
+        from app.work_environment import SnapshotEditingSessions
+        from app.workspace_provisioner import WorkspaceProvisioner, ProvisioningPolicy
+        old, head = self._integrated_workspace()
+        self.runtime.sessions = SnapshotEditingSessions(self.db)
+        sid = self.runtime.sessions.open(self.member, old)['session_id']
+        prov = WorkspaceProvisioner(Mock(), asynchronous=True)
+        self.runtime.provisioner = prov
+        payload = dict(previous_basis_id=old.id, session_id=sid)
+        saved = {'main.txt': ('100644', b'synthetic edited file\n'), 'index.html': ('100644', b'local')}
+        self.workspaces.saved_snapshot = lambda *_: dict(saved)
+        init = Mock(side_effect=lambda target, base, bid, *_: self.workspaces.initialize(target, base, bid))
+        self.workspaces.initialize_handoff = init
+        def preview():
+            return self.request('POST', '/environment/handoff-preview', payload)
+        with patch.object(self.git, 'new_directory', side_effect=portable.directory), \
+             patch('app.change_request_integration.IntegrationJournal', portable.PortableJournal):
+            result = preview()
+            self.assertEqual(result.status_code, 200, result.text)
+            self.assertEqual(result.json()['changes'], [{'path':'index.html', 'action':'add'}])
+            body = dict(payload, request_id=str(uuid4()), handoff_digest=result.json()['handoff_digest'])
+            def send():
+                return self.request('POST', '/environment', body)
+            self.git.run('update-ref', 'refs/heads/main', self.base, head)
+            self.assertEqual(send().status_code, 409)
+            self.git.run('update-ref', 'refs/heads/main', head, self.base)
+            approval = self.db.query(models.ChangeRequestReview).one()
+            approval.decision, approval.reason = 'CHANGES_REQUESTED', 'synthetic'
+            self.db.commit()
+            self.assertEqual(preview().json()['detail']['code'], 'HANDOFF_NOT_INTEGRATED')
+            approval.decision, approval.reason = 'APPROVED', None
+            self.db.commit()
+            record = self.db.query(models.ChangeRequestIntegration).one()
+            completed = record.integrated_at
+            record.status, record.integrated_at = 'PREPARED', None
+            self.db.commit()
+            self.assertEqual(preview().json()['detail']['code'], 'HANDOFF_NOT_INTEGRATED')
+            record.status, record.integrated_at = 'COMPLETED', completed
+            self.db.commit()
+            saved['new'] = ('100644', b'changed')
+            self.assertEqual(send().json()['detail']['code'], 'HANDOFF_CHANGED')
+            del saved['new']
+            prov.policy = ProvisioningPolicy(max_total=1, max_per_member=1)
+            self.assertEqual(send().json()['detail']['code'], 'PROVISIONING_RETAINED_CAPACITY_EXCEEDED')
+            self.assertFalse(init.called)
+            prov.policy = ProvisioningPolicy(max_total=1, max_per_member=1, max_retained=2)
+            changed = dict(saved, **{'index.html': ('100644', b'changed')})
+            with patch.object(self.workspaces, 'saved_snapshot', side_effect=[saved, saved, changed]):
+                failed = send().json()
+            self.assertEqual(failed, dict(request_id=body['request_id'], state='FAILED', basis_id=None,
+                                          outcome='RECORDED', previous_basis_id=old.id))
+            self.assertEqual(send().json(), failed)
+            self.assertEqual(self.request('GET', '/environment/requests/' + body['request_id']).json(), failed)
+            init.assert_not_called()
+            prov.check_retained_capacity(self.db)
+            body['request_id'] = str(uuid4())
+            response = send()
+            self.assertEqual(response.status_code, 200, response.text)
+            new = self.db.get(models.WorkBasis, response.json()['basis_id'])
+            self.assertEqual(new.base_commit, head)
+            self.assertNotEqual(new.workspace_id, old.workspace_id)
+            self.assertEqual(init.call_args.args[3][old.folder_path + '/index.html'], saved['index.html'])
+            self.assertEqual(send().json()['basis_id'], new.id)
+            init.assert_called_once()
+            self.assertEqual(self.git.basis_ref(old.id), self.base)
+            self.assertEqual(old.state, 'ACTIVE')
+            self.assertEqual(self.git.main_commit(), head)
 
 
 class WorkspacePlatformTests(unittest.TestCase):

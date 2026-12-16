@@ -157,6 +157,63 @@ test('編集セッションを自己申告で有効にしない',async()=>{
   await f.m.connectSession();assert.equal(f.s.sessionConnected,false);assert.ok(f.s.error)
 })
 
+const handoffPreview = {handoff_digest:'a'.repeat(64),changes:[{path:'index.html',action:'add'}]}
+test('引継ぎは対象確認をキャンセルすると作成しない',async()=>{
+  let message
+  const f=fixture({confirm:text=>{message=text;return false},override:c=>c.path.endsWith('/handoff-preview')?handoffPreview:undefined})
+  await f.m.handoffSaved()
+  assert.match(message,/追加 index.html/)
+  assert.equal(posts(f).length,1)
+})
+for (const lost of [false,true]) test('初期化前の確定失敗で明示的な再準備を許可する lost='+lost,async()=>{
+  const failed={state:'FAILED',outcome:'RECORDED',request_id:REQUEST,previous_basis_id:BID,basis_id:null}
+  const f=fixture({override:c=>{
+    if(c.path.endsWith('/handoff-preview'))return handoffPreview
+    if(c.path.endsWith('/environment'))return lost ? Promise.reject(new ApiError(0,'NETWORK_UNKNOWN')) : failed
+    if(c.path.endsWith('/requests/'+REQUEST))return failed
+  }})
+  await f.m.handoffSaved()
+  if(lost)await f.m.checkEnvironment()
+  assert.match(f.s.error,/初期化前/)
+  assert.equal(posts(f).length,2)
+  await f.m.handoffSaved()
+  assert.equal(posts(f).length,4)
+})
+test('引継ぎの応答喪失は同じIDで照会し通常準備に切り替えない',async()=>{
+  const f=fixture({override:c=>{
+    if(c.path.endsWith('/handoff-preview'))return handoffPreview
+    if(c.path.endsWith('/environment'))return Promise.reject(new ApiError(0,'NETWORK_UNKNOWN'))
+    if(c.path.endsWith('/requests/'+REQUEST))return {state:'UNKNOWN',outcome:'UNKNOWN',request_id:REQUEST}
+  }})
+  await f.m.handoffSaved()
+  assert.match(f.s.error,/未確定/)
+  await f.m.checkEnvironment();await f.m.retryEnvironment();await f.m.handoffSaved()
+  assert.equal(f.s.environmentRetry,null)
+  assert.equal(posts(f).length,2)
+  assert.deepEqual(posts(f)[1].body,{request_id:REQUEST,previous_basis_id:BID,session_id:SESSION,handoff_digest:handoffPreview.handoff_digest})
+})
+test('引継ぎと異なる操作の完了応答では照会記録を消さない',async()=>{
+  const f=fixture({override:c=>{
+    if(c.path.endsWith('/handoff-preview'))return handoffPreview
+    if(c.path.endsWith('/environment')||c.path.endsWith('/requests/'+REQUEST))
+      return {state:'CONFIRMED',outcome:'RECORDED',request_id:SESSION,previous_basis_id:BID,basis_id:SESSION}
+  }})
+  await f.m.handoffSaved()
+  assert.match(f.s.error,/不明/)
+  await f.m.checkEnvironment()
+  assert.match(f.s.error,/未確定/)
+  await f.m.handoffSaved()
+  assert.equal(posts(f).length,2)
+})
+test('引継ぎの容量不足と競合を区別し自動再試行しない',async()=>{
+  for(const [code,pattern] of [['PROVISIONING_RETAINED_CAPACITY_EXCEEDED',/保持上限/],['HANDOFF_CONFLICT',/競合/]]){
+    const f=fixture({override:c=>c.path.endsWith('/handoff-preview')?handoffPreview:Promise.reject(new ApiError(409,code))})
+    await f.m.handoffSaved()
+    assert.match(f.s.error,pattern)
+    assert.equal(posts(f).length,2)
+  }
+})
+
 test('最新版取得は管理側へ明示要求し通信失敗後に自動再要求しない',async()=>{
   const f=fixture({override:c=>c.path.endsWith('/environment')?Promise.reject(new ApiError(0,'NETWORK_UNKNOWN')):undefined})
   await f.m.prepareEnvironment(true);await f.m.prepareEnvironment(true)
