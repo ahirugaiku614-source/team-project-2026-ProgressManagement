@@ -1128,6 +1128,18 @@ def configured_provisioner_server(settings, *, enabled=False):
     )
 
 
+def serve_provisioner(server):
+    stopped = False
+
+    def request_stop(*_):
+        nonlocal stopped
+        stopped = True
+
+    for signum in (signal.SIGTERM, signal.SIGINT):
+        signal.signal(signum, request_stop)
+    server.serve(lambda: stopped, interruptible_accept=True)
+
+
 if __name__ == '__main__':
     import argparse
     parser = argparse.ArgumentParser()
@@ -1138,7 +1150,4 @@ if __name__ == '__main__':
         reject()
     settings = json.loads(private_bytes(args.settings, 65536))
     server = configured_provisioner_server(settings, enabled=True)
-    stopped = []
-    for signum in (signal.SIGTERM, signal.SIGINT):
-        signal.signal(signum, lambda *_: stopped.append(True))
-    server.serve(lambda: bool(stopped))
+    serve_provisioner(server)
