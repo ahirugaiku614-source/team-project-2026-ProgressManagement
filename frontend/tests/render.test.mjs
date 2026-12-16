@@ -15,8 +15,8 @@ let Panel
 try { Panel = (await server.ssrLoadModule('/src/components/CodeSharingPanel.vue')).default }
 catch (error) { await server.close(); throw error }
 test.after(async () => { await server.close() })
-async function render(state) {
-  const model = createWorkflow({ state, request: async () => { throw Error('通信禁止') } })
+async function render(state, sessionSource = null) {
+  const model = createWorkflow({ state, sessionSource, request: async () => { throw Error('通信禁止') } })
   return renderToString(createSSRApp({ render: () => h(Panel, { state, model }) }))
 }
 function sample() {
@@ -47,6 +47,38 @@ test('HTML・スクリプト・イベント属性をテキストとして描画�
 test('未接続時に保存済み・取得成功と見せず、収集を無効化する', async () => {
   const html=await render(sample())
   assert.ok(html.includes('保存状態を確認できない'));assert.ok(/disabled[^>]*>保存済み変更を固定して確認/.test(html))
+})
+
+test('配備結果不明・休止中には照会を表示し再配備しない', async () => {
+  const s = sample()
+  for (const state of [{ provisioning_reason: 'PROVISIONING_RESULT_UNKNOWN' },
+    { editor_availability: 'SUSPENDED', resume_capacity: false }]) {
+    s.environment = { provisioning_enabled: true, provisioning_state: 'FAILED', ...state }
+    const html = await render(s)
+    assert.ok(html.includes('接続条件を確認'))
+    assert.ok(!html.includes('作業環境を再配備'))
+    assert.ok(!html.includes('保存した変更を引き継いで続ける'))
+  }
+})
+
+test('収集の結果不明時は再収集と提出を表示せず同じ要求の照会を残す', async () => {
+  const s = sample()
+  s.journal = { basis_id: s.basis.id, request_id: '11111111-1111-4111-8111-111111111112', pending: 'COLLECTION' }
+  const html = await render(s)
+  assert.ok(html.includes('提出結果を確認'))
+  assert.ok(!html.includes('保存済み変更を固定して確認'))
+  assert.ok(!html.includes('変更を提出</button>'))
+})
+
+test('他者の提出は差分の後にレビューでき、自己承認と結果不明時の再操作を表示しない', async () => {
+  const s = sample()
+  const html = await render(s)
+  assert.ok(html.indexOf('承認する') > html.indexOf('src/search.txt'))
+  s.reviewUncertain = true
+  assert.ok(!(await render(s)).includes('承認する'))
+  s.reviewUncertain = false
+  s.detail.submitted_by = s.me.id
+  assert.ok(!(await render(s)).includes('承認する'))
 })
 
 test('方式Cの未保存除外と確認時点の固定内容を説明する', async () => {
@@ -88,4 +120,35 @@ test('合成データ専用の静的確認用HTMLを生成する', async () => {
   const css=source.match(/<style scoped>([\s\S]*?)<\/style>/)[1]
   const directory=new URL('../artifacts/',import.meta.url);await mkdir(directory,{recursive:true})
   await writeFile(new URL('code-sharing-synthetic.html',directory),'<!doctype html><html lang="ja"><meta charset="utf-8"><meta name="viewport" content="width=device-width"><title>合成表示の確認</title><style>'+css+'</style><p>合成データの静的表示です。操作は動作しません。実環境の成功を示すものではありません。</p>'+html+'</html>')
+})
+
+test('基準不一致・壊れた操作記録では作業の切替や再配備を案内しない', async () => {
+  const s = sample()
+  s.environment = { provisioning_enabled:true, provisioning_state:'FAILED' }
+  for (const j of [{basis_id:'previous'}, {basis_id:s.basis.id,pending:'INVALID'}]) {
+    s.journal = j
+    const html = await render(s, async () => null)
+    assert.match(html, /現在の作業基準を照合できません/)
+    assert.doesNotMatch(html, /作業環境を再配備|保存した変更を引き継いで続ける|次の変更・修正後の提出を準備/)
+    assert.match(html, /disabled[^>]*>保存済み変更を固定して確認/)
+  }
+})
+test('完了済み提出の記録を残したまま基準を切り替えない', async () => {
+  const s = sample()
+  s.journal = {basis_id:s.basis.id,request_id:'recorded',pending:null}
+  s.result = {conversion_state:'READY'}
+  const html = await render(s, async () => null)
+  assert.match(html, /disabled[^>]*>保存した変更を引き継いで続ける/)
+  assert.match(html, /disabled[^>]*>最新版を取得/)
+  assert.match(html, /環境を切り替える前に「次の変更/)
+  assert.match(html, /<button class="secondary"(?![^>]*disabled)[^>]*>次の変更/)
+})
+test('配備失敗後も同じ準備操作に必要な認証を確認できる', async () => {
+  const s = sample()
+  s.environment = {provisioning_enabled:true, provisioning_state:'FAILED'}
+  s.environmentRetry = {previous_basis_id:s.basis.id}
+  const html = await render(s)
+  assert.match(html, /<button class="secondary"(?![^>]*disabled)[^>]*>編集セッションを確認/)
+  assert.match(html, /disabled[^>]*>同じIDで準備を再実行/)
+  assert.match(html, /disabled[^>]*>作業環境を再配備/)
 })
