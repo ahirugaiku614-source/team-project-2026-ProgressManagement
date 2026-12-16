@@ -165,22 +165,27 @@ class TaskReviewService:
             proof=(initialize_request(target,base,basis_id,baseline_files,initialization_request_id or basis_id)
                    if initialize_request else initialize_snapshot(target,base,basis_id,baseline_files) if initialize_snapshot
                    else self.workspaces.initialize(target,base,basis_id))
-            if (not isinstance(proof,WorkspaceInitialization) or proof.basis_id!=basis_id
-                    or proof.target!=target or proof.base_commit!=base
-                    or str(UUID(proof.workspace_id))!=proof.workspace_id
-                    or type(proof.source_generation) is not int or proof.source_generation<=0
-                    or self.workspaces.verify(proof) is not True):conflict()
-            row=models.WorkBasis(id=basis_id,member_id=actor.id,team_id=team_id,project_id=project_id,
-                task_id=task_id,workspace_id=proof.workspace_id,source_generation=proof.source_generation,
-                folder_path=target.folder_path,binding_version=binding_version(self.db,task_id),base_commit=base,
-                policy_version=POLICY_VERSION,created_at=datetime.utcnow(),state='ACTIVE')
-            # 新規初期化の証拠からだけ保存元世代を登録する。利用者は世代を指定できない。
-            if self.db.get(models.WorkWorkspaceRevision,proof.workspace_id) is not None:conflict()
-            self.db.add(models.WorkWorkspaceRevision(workspace_id=proof.workspace_id,generation=proof.source_generation))
-            git.pin_basis(basis_id,base)
-            git.journal_create(basis_id,'basis',self._basis_record(row))
-            self.db.add(row);self.db.commit()
+            row = self._register_basis(git, actor, target, base, basis_id, proof)
+            self.db.commit()
             return row
+
+    def _register_basis(self, git, actor, target, base, basis_id, proof):
+        if (not isinstance(proof,WorkspaceInitialization) or proof.basis_id!=basis_id
+                or proof.target!=target or proof.base_commit!=base
+                or str(UUID(proof.workspace_id))!=proof.workspace_id
+                or type(proof.source_generation) is not int or proof.source_generation<=0
+                or self.workspaces.verify(proof) is not True):conflict()
+        row=models.WorkBasis(id=basis_id,member_id=actor.id,team_id=target.team_id,project_id=target.project_id,
+            task_id=target.task_id,workspace_id=proof.workspace_id,source_generation=proof.source_generation,
+            folder_path=target.folder_path,binding_version=binding_version(self.db,target.task_id),base_commit=base,
+            policy_version=POLICY_VERSION,created_at=datetime.utcnow(),state='ACTIVE')
+        # 新規初期化の証拠からだけ保存元世代を登録する。利用者は世代を指定できない。
+        if self.db.get(models.WorkWorkspaceRevision,proof.workspace_id) is not None:conflict()
+        self.db.add(models.WorkWorkspaceRevision(workspace_id=proof.workspace_id,generation=proof.source_generation))
+        git.pin_basis(basis_id,base)
+        git.journal_create(basis_id,'basis',self._basis_record(row))
+        self.db.add(row)
+        return row
 
     @staticmethod
     def _basis_record(basis):

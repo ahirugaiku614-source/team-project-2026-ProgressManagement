@@ -19,6 +19,17 @@ from app.submission_provider import ProviderUnavailable
 from app.review_git import valid_path
 
 
+def manifest_digest(manifest):
+    return hashlib.sha256(json.dumps(manifest, sort_keys=True, separators=(',', ':')).encode()).hexdigest()
+
+
+def matches_baseline(record, current):
+    # 引継ぎ時の初期配置には未提出分があるため、判定には共有HEADを使う。
+    if 'baseline_digest' in record:
+        return manifest_digest(current) == record['baseline_digest']
+    return current == record['files']
+
+
 def mount_id(fd):
     with open('/proc/self/fdinfo/' + str(fd), 'rb') as stream:
         values = [line.split(b':', 1)[1].strip() for line in stream if line.startswith(b'mnt_id:')]
@@ -53,6 +64,13 @@ class MappedWorkspaces:
         adapter=self.adapter(target.student_id,target.project_id)
         initialize=getattr(adapter,'initialize_for_request',None)
         return initialize(target,base,basis_id,files,request_id) if initialize else adapter.initialize_from_snapshot(target,base,basis_id,files)
+
+    def initialize_handoff(self, target, base, basis_id, files, request_id, baseline):
+        adapter = self.adapter(target.student_id, target.project_id)
+        return adapter.initialize_handoff(target, base, basis_id, files, request_id, baseline)
+
+    def saved_snapshot(self, basis, session_id):
+        return self.adapter(basis.member_id, basis.project_id).saved_snapshot(basis, session_id)
 
     def verify(self, proof):
         return self.adapter(proof.target.student_id, proof.target.project_id).verify(proof)
@@ -131,7 +149,7 @@ class LinuxWorkspaces:
             os.close(parent)
             raise
 
-    def initialize_from_snapshot(self, target, base, basis_id, files):
+    def initialize_from_snapshot(self, target, base, basis_id, files, *, baseline_digest=None):
         self.canonical(basis_id)
         # DB IDとOS UIDを混同せず、管理側の固定対応を別々に照合する。
         if target.student_id != self.member_id or target.project_id != self.project_id:
@@ -167,7 +185,10 @@ class LinuxWorkspaces:
                 os.close(target_dir)
                 os.fchmod(work, 0o700);os.fsync(work)
             finally:os.close(work)
-            record = json.dumps({'proof': asdict(proof), 'files': manifest}, sort_keys=True).encode()
+            evidence = {'proof': asdict(proof), 'files': manifest}
+            if baseline_digest is not None:
+                evidence['baseline_digest'] = baseline_digest
+            record = json.dumps(evidence, sort_keys=True).encode()
             fd = os.open('m-' + workspace_id + '.json', os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600, dir_fd=root)
             with os.fdopen(fd, 'wb') as stream:
                 stream.write(record);stream.flush();os.fsync(stream.fileno())
@@ -211,12 +232,26 @@ class LinuxWorkspaces:
                 second = self.scan(work)
                 if first != second:
                     return False
-                if first == record['files']:
+                if matches_baseline(record, first):
                     return True
                 return expected_files is not None and first == expected_files
             finally:os.close(work)
 
-    def scan(self, root):
+    def saved_snapshot(self, proof):
+        if not self.verify(proof):
+            raise ProviderUnavailable('Workspace evidence mismatch')
+        with self.root_fd() as root:
+            work = os.open('w-' + proof.workspace_id, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=root)
+            try:
+                files = {}
+                first = self.scan(work, capture=files, prefix_filter=proof.target.folder_path + '/')
+                if first != self.scan(work) or not self.verify(proof):
+                    raise ProviderUnavailable('Workspace changed during handoff')
+                return files
+            finally:
+                os.close(work)
+
+    def scan(self, root, *, capture=None, prefix_filter=None):
         result = {};total = scanned = 0;device = os.fstat(root).st_dev
         deadline = time.monotonic() + 30
         # st_devだけでは同一FSのbind mountを検出できない。
@@ -255,6 +290,11 @@ class LinuxWorkspaces:
                         total += len(body)
                         if total > 10 * 1024 * 1024:raise ProviderUnavailable('Workspace size exceeded')
                         result[path] = ['100755' if before.st_mode & 0o111 else '100644', hashlib.sha256(body).hexdigest()]
+                        if capture is not None and path.startswith(prefix_filter):
+                            from app.submission_collection import excluded
+                            relative = path[len(prefix_filter):]
+                            if not any(excluded(part) for part in relative.split('/')):
+                                capture[relative] = (result[path][0], bytes(body))
                     else:raise ProviderUnavailable('Workspace links or special files are forbidden')
                 finally:os.close(fd)
         walk(root)

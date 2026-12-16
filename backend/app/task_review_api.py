@@ -362,8 +362,14 @@ class SnapshotCollectionInput(EmptyInput):
     permit: str = Field(min_length=43, max_length=43, pattern=r'^[A-Za-z0-9_-]{43}$', repr=False)
 
 
+class HandoffPreviewInput(EmptyInput):
+    previous_basis_id: UUID
+    session_id: UUID
+
+
 class EnvironmentInput(EmptyInput):
     request_id: UUID
+    handoff_digest: str | None = Field(default=None, pattern=r'^[0-9a-f]{64}$')
     previous_basis_id: UUID | None = None
     session_id: UUID | None = None
 
@@ -451,9 +457,23 @@ def create_task_review_router(member_resolver):
                     runtime=Depends(get_work_environment)):
         return runtime.status(user, team_id, project_id, task_id)
 
+    @router.post(root + '/environment/handoff-preview')
+    def handoff_preview(team_id: int, project_id: int, task_id: int, payload: HandoffPreviewInput,
+                        user=Depends(member_resolver), runtime=Depends(get_work_environment)):
+        from app.saved_work_handoff import prepare_handoff
+        return prepare_handoff(runtime, user, team_id, project_id, task_id,
+                               str(payload.previous_basis_id), str(payload.session_id))
+
     @router.post(root + '/environment')
     def prepare_environment(team_id: int, project_id: int, task_id: int, payload: EnvironmentInput,
                             user=Depends(member_resolver), runtime=Depends(get_work_environment)):
+        if payload.handoff_digest is not None:
+            from app.saved_work_handoff import prepare_handoff
+            if not payload.previous_basis_id or not payload.session_id:
+                raise PublicError(422, 'INVALID_REQUEST')
+            return prepare_handoff(runtime, user, team_id, project_id, task_id,
+                                   str(payload.previous_basis_id), str(payload.session_id),
+                                   str(payload.request_id), payload.handoff_digest)
         return runtime.prepare(user, team_id, project_id, task_id, str(payload.request_id),
             str(payload.previous_basis_id) if payload.previous_basis_id else None,
             str(payload.session_id) if payload.session_id else None)

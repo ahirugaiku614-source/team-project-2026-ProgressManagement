@@ -4,6 +4,11 @@ export class ApiError extends Error {
 }
 
 export const explanations = {
+  HANDOFF_NOT_INTEGRATED: '最後の正式収集に対応する承認と統合完了を確認できません。提出・レビュー履歴を確認してください。',
+  HANDOFF_UNAVAILABLE: 'この環境では保存済み変更を引き継げません。',
+  HANDOFF_NO_CHANGES: '共有版に追加で引き継ぐ保存済み変更はありません。',
+  HANDOFF_CHANGED: '確認後に共有版または保存内容が変わりました。引継ぎ対象を確認し直してください。',
+  HANDOFF_CONFLICT: '共有版と保存済み変更が競合しています。元の環境を保持して引継ぎを止めました。',
   PROVISIONING_RETAINED_CAPACITY_EXCEEDED: '休止中を含む作業環境の保持上限に達しました。管理者に確認してください。',
   SYNTHETIC_AUTH_REQUIRED: '合成環境のログイン期限または失効状態を確認してください。ログインし直す必要があります。',
   SYNTHETIC_AUTH_UNAVAILABLE: '合成認証の台帳またはDBを確認できません。変更操作を止め、管理者へ確認してください。',
