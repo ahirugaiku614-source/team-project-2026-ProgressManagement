@@ -86,6 +86,11 @@ export function getTasks(teamId, projectId = null) {
   return apiRequest(`/api/teams/${teamId}/tasks${query}`)
 }
 
+// 個人のコードファイル一覧
+export function getFiles() {
+  return apiRequest('/api/files')
+}
+
 // タスクの新規作成
 export function createTask(teamId, task) {
   return apiRequest(`/api/teams/${teamId}/tasks`, {

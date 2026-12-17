@@ -69,8 +69,11 @@
 
 <script setup>
 import { ref, computed, onMounted, onBeforeUnmount } from 'vue'
+import { useRoute } from 'vue-router'
 import { VueMonacoEditor } from '@guolao/vue-monaco-editor'
 import { auth } from '../firebase'
+
+const route = useRoute()
 
 // ブラウザからアクセスするFastAPIのURL（Docker内部のbackendではない）
 const API_BASE = import.meta.env.VITE_API_BASE_URL || 'http://localhost:8000'
@@ -134,7 +137,11 @@ async function loadFiles() {
     files.value = data
     saved.clear()
     data.forEach(f => saved.set(f.id, snapshot(f)))
-    activeFileId.value = data[0]?.id ?? null
+    const requestedFileId = String(route.query.fileId || '')
+    activeFileId.value =
+      data.find(file => String(file.id) === requestedFileId)?.id ??
+      data[0]?.id ??
+      null
     showMessage('ファイルを読み込みました')
   } catch (error) {
     showMessage(error.message, true)
@@ -180,6 +187,7 @@ async function saveFile() {
       body: JSON.stringify(payload)
     })
     saved.set(file.id, JSON.stringify([payload.name, payload.language, payload.content]))
+    recordRecentFile(file)
     showMessage(`${file.name} を保存しました`)
   } catch (error) {
     showMessage(error.message, true)
@@ -204,6 +212,36 @@ async function deleteFile() {
   } finally {
     busy.value = false
   }
+}
+
+function recordRecentFile(file) {
+  const userKey = auth.currentUser?.uid
+  if (!userKey) return
+
+  const storageKey = `recent-file-history:${userKey}`
+  let history = []
+  try {
+    history = JSON.parse(window.localStorage.getItem(storageKey) || "[]")
+  } catch {
+    history = []
+  }
+
+  const entry = {
+    id: String(file.id),
+    name: file.name,
+    path: "個人ファイル",
+    updatedAt: new Date().toISOString(),
+    userId: userKey,
+    teamId: route.query.teamId ? String(route.query.teamId) : null,
+    projectId: route.query.projectId ? String(route.query.projectId) : null
+  }
+
+  history = [
+    entry,
+    ...history.filter(item => item.id !== entry.id)
+  ].slice(0, 10)
+
+  window.localStorage.setItem(storageKey, JSON.stringify(history))
 }
 
 function warnBeforeUnload(event) {
