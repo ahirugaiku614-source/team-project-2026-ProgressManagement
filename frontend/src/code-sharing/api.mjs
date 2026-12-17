@@ -4,6 +4,10 @@ export class ApiError extends Error {
 }
 
 export const explanations = {
+  LOCAL_FILE_INVALID: '選択したファイル・パス・差分を確認できません。対象とサイズを確認してください。',
+  LOCAL_EXPORT_INVALID: '取得時の作業基準を確認できません。担当ファイルを取得し直してください。',
+  LOCAL_CONFLICT: '共有版や保存済み変更と競合しています。取り込まず、変更箇所を確認してください。',
+  LOCAL_NO_CHANGES: '取り込む変更はありません。',
   HANDOFF_NOT_INTEGRATED: '最後の正式収集に対応する承認と統合完了を確認できません。提出・レビュー履歴を確認してください。',
   HANDOFF_UNAVAILABLE: 'この環境では保存済み変更を引き継げません。',
   HANDOFF_NO_CHANGES: '共有版に追加で引き継ぐ保存済み変更はありません。',
@@ -64,6 +68,8 @@ export function explain(error) {
 
 export function createApi({ base = '', getToken, fetchImpl = globalThis.fetch, timeout = 15000 }) {
   return async (path, { method = 'GET', body, signal } = {}) => {
+    const responseLimit = (path.endsWith('/environment/local-export') ? 24
+      : path.endsWith('/environment/local-preview') ? 8 : 2) * 1024 * 1024
     if (!path.startsWith('/api/') || path.includes('..')) throw new ApiError(422, 'INVALID_REQUEST')
     const timer = AbortSignal.timeout(timeout)
     const deadline = signal ? AbortSignal.any([signal, timer]) : timer
@@ -80,6 +86,7 @@ export function createApi({ base = '', getToken, fetchImpl = globalThis.fetch, t
       if (!token) throw new ApiError(401, 'AUTHENTICATION_REQUIRED')
       const response = await fetchImpl(base + path, {
         method, signal: deadline, cache: 'no-store',
+        ...(path.includes('/environment/local-') ? { mode: 'same-origin', redirect: 'error' } : {}),
         headers: { Authorization: `Bearer ${token}`, ...(body === undefined ? {} : { 'Content-Type': 'application/json' }) },
         ...(body === undefined ? {} : { body: JSON.stringify(body) }),
       })
@@ -90,13 +97,13 @@ export function createApi({ base = '', getToken, fetchImpl = globalThis.fetch, t
         while (true) {
           const { value, done } = await reader.read(); if (done) break
           size += value.byteLength
-          if (size > 2 * 1024 * 1024) { await reader.cancel(); throw new ApiError(502, 'RESPONSE_INVALID') }
+          if (size > responseLimit) { await reader.cancel(); throw new ApiError(502, 'RESPONSE_INVALID') }
           text += decoder.decode(value, { stream: true })
         }
         text += decoder.decode()
       } else {
         text = await response.text()
-        if (text.length > 2 * 1024 * 1024) throw new ApiError(502, 'RESPONSE_INVALID')
+        if (new TextEncoder().encode(text).length > responseLimit) throw new ApiError(502, 'RESPONSE_INVALID')
       }
       let data
       try { data = JSON.parse(text) } catch { throw new ApiError(502, 'RESPONSE_INVALID') }

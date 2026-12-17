@@ -588,6 +588,18 @@ class WorkEditingSession(Base):
     revoked_at = Column(DateTime, nullable=True)
 
 
+class LocalFileExport(Base):
+    """担当範囲の取得証跡。本文・認証情報は記録しない。"""
+    __tablename__ = 'local_file_exports'
+    __table_args__ = ({'info': {'requires_explicit_migration': True}},)
+    id = Column(String(36), primary_key=True)
+    basis_id = Column(String(36), ForeignKey('work_bases.id', ondelete='CASCADE'), nullable=False, index=True)
+    binding = Column(String(64), nullable=False)
+    head = Column(String(40), nullable=False)
+    manifest = Column(Text, nullable=False)
+    created_at = Column(DateTime, nullable=False)
+
+
 class WorkEnvironmentOperation(Base):
     """準備・最新版取得の受付証拠。応答不明でも別の環境を自動生成しない。"""
     __tablename__ = 'work_environment_operations'
