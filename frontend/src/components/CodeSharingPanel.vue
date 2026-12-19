@@ -1,5 +1,6 @@
 <script setup>
 import { computed, onMounted, onBeforeUnmount, ref } from 'vue'
+import LocalFilesPanel from './LocalFilesPanel.vue'
 import { permissions, provisioningStatusLabel, reviewLabel, serverTime } from '../code-sharing/workflow.mjs'
 const props = defineProps({ state: { type: Object, required: true }, model: { type: Object, required: true } })
 defineEmits(['choose'])
@@ -89,6 +90,7 @@ const readyForDiff = computed(() => s.value.result?.collection_state === 'SUBMIT
               <button v-if="s.environmentRetry && !checkOnly" class="secondary" :disabled="s.busy || (s.environmentRetry.previous_basis_id && (!model.active() || !s.sessionConnected))" @click="model.retryEnvironment">同じIDで準備を再実行</button>
             </details>
             <template v-if="model.active() && !checkOnly && s.sessionConnected">
+              <LocalFilesPanel v-if="model.allowLocalFiles && !s.journal" :state="s" :model="model" />
               <p>承認・統合後に編集を続ける場合は、保存した未提出の変更を新しい環境へ移せます。元の環境は残ります。</p>
               <p v-if="s.journal" class="notice" role="status">{{ completed && !s.journal.pending ? '環境を切り替える前に「次の変更・修正後の提出を準備」を選んでください。提出記録は残ります。' : '環境を切り替える前に、下の収集・提出結果を確認してください。' }}</p>
               <button class="secondary" :disabled="s.busy || !!s.journal || !!s.environmentRetry" @click="model.handoffSaved">保存した変更を引き継いで続ける</button>

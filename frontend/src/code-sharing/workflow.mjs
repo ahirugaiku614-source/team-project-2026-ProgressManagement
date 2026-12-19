@@ -1,4 +1,5 @@
 import { ApiError, explain } from './api.mjs'
+import { checkedFiles, checkSelection, checkedDiff } from './localFiles.mjs'
 
 export const positiveId = value => /^[1-9]\d*$/.test(String(value ?? '')) && Number.isSafeInteger(Number(value)) ? Number(value) : null
 const uuid = value => typeof value === 'string' && /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(value)
@@ -35,7 +36,7 @@ export function initialState() {
     loading: false, detailLoading: false, busy: false, operation: null, reviewUncertain: false, message: '', error: '', filter: 'すべて',
     basis: null, environment: null, environmentRetry: null, candidates: [], selectedDeletes: [], deletionIds: [], preview: null,
     journal: null, result: null, title: '', description: '', previousRequestId: null, reason: '',
-    sessionConnected: false, visibleFiles: 40 }
+    sessionConnected: false, visibleFiles: 40, localFiles: null, localPreview: null }
 }
 
 export function permissions(s) {
@@ -50,12 +51,15 @@ export function permissions(s) {
 }
 
 export function createWorkflow({ request, state = initialState(), storage = null, now = () => Date.now(),
-  makeId = () => crypto.randomUUID(), confirm = () => false, sessionSource = null,
+  makeId = () => crypto.randomUUID(), confirm = () => false, sessionSource = null, allowLocalFiles = false,
   scheduleEditorLease = (callback, delay) => { const timer = setTimeout(callback, delay); timer.unref?.(); return timer },
   cancelEditorLease = timer => clearTimeout(timer) } = {}) {
   // 本番の編集セッション取得契約はまだない。テストの明示注入以外では収集を許可しない。
   // セッションIDを手入力する画面や、URLから模擬機能へ切り替える機能は作らない。
   const s = state; s.sessionConnected = !!sessionSource
+  let localExport = null, localPayload = null
+  function resetLocalPreview() { localPayload = null; s.localPreview = null }
+  function clearLocal() { resetLocalPreview(); localExport = null; s.localFiles = null }
   let managedSession = null
   let managedSessionExpires = 0
   let editorLeaseTimer = null, editorLeaseVersion = 0
@@ -92,6 +96,7 @@ export function createWorkflow({ request, state = initialState(), storage = null
   }
   function read(k) { try { const value = storage?.getItem(k) || 'null'; return value.length > 4096 ? { invalid: true } : JSON.parse(value) } catch { return { invalid: true } } }
   function clearWork() {
+    clearLocal()
     stopEditorLease()
     managedSession = null; managedSessionExpires = 0; s.sessionConnected = !!sessionSource
     s.editorUrl = null
@@ -173,12 +178,13 @@ export function createWorkflow({ request, state = initialState(), storage = null
       const [current, environment] = await Promise.all([get(base + '/work-bases/current'), get(base + '/work-bases/environment')])
       if (e !== epoch || work !== workEpoch) return
       if (s.basis?.id !== current.basis?.id) {
+        clearLocal()
         // 新世代へ旧session・確認ID・接続リンクを持ち越さない。旧環境自体は削除しない。
         stopEditorLease(); managedSession = null; managedSessionExpires = 0; s.sessionConnected = !!sessionSource
         s.preview = null; s.editorUrl = null; s.result = null; s.environmentRetry = null
       }
       s.basis = current.basis; setEnvironment(environment); restore()
-    } catch (error) { if (e === epoch && work === workEpoch) { s.error = explain(error); s.preview = null; s.basis = null; s.environment = null } }
+    } catch (error) { if (e === epoch && work === workEpoch) { clearLocal(); s.error = explain(error); s.preview = null; s.basis = null; s.environment = null } }
     finally { if (e === epoch && work === workEpoch) s.loading = false }
   }
   async function mutate(kind, action) {
@@ -358,18 +364,20 @@ export function createWorkflow({ request, state = initialState(), storage = null
     s.error = '初期化前の再確認で引継ぎを中止しました。保存内容と接続状態を確認し、再度引継ぎを行ってください。'
     return true
   }
-  async function sendEnvironment(record, e, handoff = null) {
+  async function sendEnvironment(record, e, handoff = null, local = null) {
     const path = taskPath() + '/work-bases/environment', k = key() + ':environment'
     const previous = record.previous_basis_id
-    const session = handoff ? handoff.session : previous ? (sessionSource ? await sessionSource() : managedSession) : null
+    const session = local?.session_id ?? handoff?.session ?? (previous ? (sessionSource ? await sessionSource() : managedSession) : null)
     if (e !== epoch) return
-    const result = await request(path, { method: 'POST', body: { request_id: record.request_id,
+    const result = await request(local ? path + '/local-import' : path, { method: 'POST', body: local
+      ? { ...local, request_id: record.request_id } : { request_id: record.request_id,
       previous_basis_id: previous, session_id: session, ...(handoff ? { handoff_digest: handoff.digest } : {}) } })
     if (e !== epoch) return
     if (handoffFailed(record, result)) return
     if (result.state !== 'CONFIRMED' || !uuid(result.basis_id) || !matchesHandoff(record, result)) {
       s.error = '作業環境の準備結果が不明です。再実行せず結果を確認してください。'; return
     }
+    if (record.local) clearLocal()
     save(k, null); s.environmentRetry = null; await refreshWork()
     if (e !== epoch) return
     if (s.environment?.provisioning_state === 'PROVISIONING') {
@@ -428,6 +436,74 @@ export function createWorkflow({ request, state = initialState(), storage = null
       await sendEnvironment(record, e)
     })
   }
+  function localReady() {
+    return allowLocalFiles === true && s.membership && active() && !s.journal && s.sessionConnected
+      && uuid(s.basis?.id) && s.tasks.some(t => t.id === s.taskId && t.assignee_id === s.me?.id)
+      && !editorUnavailable(s) && s.environment?.provisioning_state === 'READY'
+      && s.environment.provisioning_reason !== 'PROVISIONING_RESULT_UNKNOWN'
+      && !s.environmentRetry && !read(key() + ':environment')
+  }
+  async function exportLocal() {
+    if (!localReady() || !requireCurrentSession()) return
+    await mutate('LOCAL_EXPORT', async e => {
+      clearLocal()
+      const previous = s.basis.id
+      const session = sessionSource ? await sessionSource() : managedSession
+      const current = () => e === epoch && localReady() && previous === s.basis.id
+      if (!current()) return
+      const data = await request(taskPath() + '/work-bases/environment/local-export', {
+        method: 'POST', body: { previous_basis_id: previous, session_id: session } })
+      if (!uuid(data?.export_id)) throw new ApiError(502, 'RESPONSE_INVALID')
+      const files = await checkedFiles(data.files, true)
+      if (!current()) return
+      localExport = { previous_basis_id: previous, session_id: session, export_id: data.export_id, files }
+      s.localFiles = { id: data.export_id, paths: files.map(f => f.path) }
+    })
+  }
+  function localContent(path) {
+    if (!localReady() || !requireCurrentSession() || localExport?.previous_basis_id !== s.basis.id) return
+    return localExport.files.find(f => f.path === path)?.content
+  }
+  async function previewLocal(entries, deleted) {
+    if (!localReady() || !localExport || !requireCurrentSession()) return
+    await mutate('LOCAL_PREVIEW', async e => {
+      resetLocalPreview()
+      const snapshot = localExport, deletions = [...deleted]
+      const files = await checkedFiles(entries)
+      const current = () => e === epoch && localReady() && localExport === snapshot && snapshot.previous_basis_id === s.basis.id
+      if (!current() || !requireCurrentSession()) return
+      const body = { ...snapshot, files, deletions }
+      checkSelection(body, snapshot.files)
+      const result = await request(taskPath() + '/work-bases/environment/local-preview', { method: 'POST', body })
+      if (!current()) return
+      s.localPreview = checkedDiff(result, body)
+      localPayload = { ...body, handoff_digest: result.handoff_digest }
+    })
+  }
+  async function importLocal() {
+    if (!localReady() || !localPayload || !requireCurrentSession() || localPayload.previous_basis_id !== s.basis.id) return
+    await mutate('LOCAL_IMPORT', async e => {
+      const removed = s.localPreview.filter(row => row.change === 'D').map(row => row.path)
+      if (!confirm('確認した変更を新しい環境に取り込みますか？ 正式提出は行いません。'
+        + (removed.length ? '\n削除するファイル\n' + removed.join('\n') : ''))) return
+      if (!localReady() || !localPayload || !requireCurrentSession()) return
+      const k = key() + ':environment', body = localPayload
+      const record = { request_id: makeId(), previous_basis_id: body.previous_basis_id, handoff: true, local: true }
+      save(k, record)
+      resetLocalPreview()
+      try {
+        await sendEnvironment(record, e, null, body)
+      } catch (error) {
+        if (error.status === 409 && ['LOCAL_FILE_INVALID', 'LOCAL_CONFLICT', 'LOCAL_EXPORT_INVALID', 'LOCAL_NO_CHANGES',
+          'HANDOFF_CHANGED', 'HANDOFF_CONFLICT', 'HANDOFF_NOT_INTEGRATED',
+          'PROVISIONING_RETAINED_CAPACITY_EXCEEDED', 'PROVISIONING_CAPACITY_EXCEEDED'].includes(error.code)) {
+          if (read(k)?.request_id === record.request_id) save(k, null)
+          throw error
+        }
+        if (e === epoch) s.error = '取込結果は未確定です。再送せず「準備結果を確認」で照会してください。'
+      }
+    })
+  }
   async function handoffSaved() {
     if (editorUnavailable(s) || !active() || !s.sessionConnected || s.journal?.pending || !requireCurrentSession()) return
     const k = key() + ':environment', previous = s.basis.id
@@ -470,6 +546,7 @@ export function createWorkflow({ request, state = initialState(), storage = null
       if (e !== epoch) return
       if (handoffFailed(record, result)) return
       if (result.state === 'CONFIRMED' && uuid(result.basis_id) && matchesHandoff(record, result)) {
+        if (record.local) clearLocal()
         save(key() + ':environment', null); await refreshWork()
       } else if (result.state === 'PROCESSING' && result.outcome === 'RECORDED'
           && result.request_id === record.request_id) {
@@ -712,6 +789,7 @@ export function createWorkflow({ request, state = initialState(), storage = null
   }
   function dispose() { reset() }
   return { state: s, bootstrap, selectTeam, selectProject, selectTask, refreshWork, loadReviews, openReview,
+    allowLocalFiles, localReady, exportLocal, localContent, previewLocal, resetLocalPreview, importLocal,
     refreshEnvironment, connectSession, openEditor, ensureEditorConnection, prepareEnvironment, handoffSaved, reprovisionEnvironment, checkEnvironment, retryEnvironment, checkConfirmation,
     start, collect, checkResult, loadCandidates, confirmDeletions, preview, submit, reviewAction,
     invalidatePreview, canPreview, canSubmit, active, nextChange, dispose }

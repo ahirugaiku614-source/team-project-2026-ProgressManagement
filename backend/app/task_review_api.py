@@ -1,6 +1,6 @@
 """タスク限定収集を既存ChangeRequestへ接続する公開入口。
 
-本文・OID・ref・絶対パスは入出力に含めない。依存注入はサーバー設定だけで行い、
+ローカル連携の担当範囲内テキスト以外は本文を扱わず、OID・ref・絶対パスは公開しない。
 HTTPパラメーターから模擬providerや模擬検証器を選択する機能は設けない。
 """
 import asyncio
@@ -8,6 +8,7 @@ from contextlib import asynccontextmanager, contextmanager, ExitStack
 import heapq
 import logging
 import os
+import re
 import threading
 import time
 import weakref
@@ -274,6 +275,20 @@ class SafeRoute(APIRoute):
         original = super().get_route_handler()
         async def safe(request):
             try:
+                if self.path.endswith(('/environment/local-export', '/environment/local-preview', '/environment/local-import')):
+                    # ブラウザーの同一オリジン限定。本人認証・担当・セッションの検査は別途必須。
+                    host = request.headers.get('host', '')
+                    if (not re.fullmatch(r'(?:localhost|127\.0\.0\.1|\[::1\])(?::[0-9]{1,5})?', host)
+                            or request.headers.get('origin') != f'{request.url.scheme}://{host}'
+                            or request.headers.get('sec-fetch-site', 'same-origin') != 'same-origin'):
+                        raise PublicError(403, 'REVIEW_FORBIDDEN')
+                if self.path.endswith(('/environment/local-preview', '/environment/local-import')):
+                    # JSON展開前にも上限を設ける。圧縮・長さ不明の要求は受け付けない。
+                    length = request.headers.get('content-length', '')
+                    if (not length.isdecimal() or len(length) > 8 or int(length) > 12 * 1024**2
+                            or request.headers.get('content-encoding', 'identity') != 'identity'
+                            or request.headers.get('transfer-encoding')):
+                        raise ReviewLimit()
                 response = await original(request)
             except Exception as error:
                 # 検証エラーに含まれる入力値やSQL/Gitの例外を画面へそのまま返さない。
@@ -367,6 +382,22 @@ class HandoffPreviewInput(EmptyInput):
     session_id: UUID
 
 
+class LocalFile(EmptyInput):
+    path: str = Field(max_length=512)
+    content: str = Field(max_length=1024**2, repr=False)
+
+
+class LocalPreviewInput(HandoffPreviewInput):
+    export_id: UUID
+    files: list[LocalFile] = Field(max_length=1000)
+    deletions: list[str] = Field(max_length=1000)
+
+
+class LocalImportInput(LocalPreviewInput):
+    request_id: UUID
+    handoff_digest: str = Field(pattern=r'^[0-9a-f]{64}$')
+
+
 class EnvironmentInput(EmptyInput):
     request_id: UUID
     handoff_digest: str | None = Field(default=None, pattern=r'^[0-9a-f]{64}$')
@@ -456,6 +487,28 @@ def create_task_review_router(member_resolver):
     def environment(team_id: int, project_id: int, task_id: int, user=Depends(member_resolver),
                     runtime=Depends(get_work_environment)):
         return runtime.status(user, team_id, project_id, task_id)
+
+    @router.post(root + '/environment/local-export')
+    def local_export(team_id: int, project_id: int, task_id: int, payload: HandoffPreviewInput,
+                     user=Depends(member_resolver), runtime=Depends(get_work_environment)):
+        from app.saved_work_handoff import prepare_handoff
+        return prepare_handoff(runtime, user, team_id, project_id, task_id,
+                               str(payload.previous_basis_id), str(payload.session_id), local=payload)
+
+    @router.post(root + '/environment/local-preview')
+    def local_preview(team_id: int, project_id: int, task_id: int, payload: LocalPreviewInput,
+                      user=Depends(member_resolver), runtime=Depends(get_work_environment)):
+        from app.saved_work_handoff import prepare_handoff
+        return prepare_handoff(runtime, user, team_id, project_id, task_id,
+                               str(payload.previous_basis_id), str(payload.session_id), local=payload)
+
+    @router.post(root + '/environment/local-import')
+    def local_import(team_id: int, project_id: int, task_id: int, payload: LocalImportInput,
+                     user=Depends(member_resolver), runtime=Depends(get_work_environment)):
+        from app.saved_work_handoff import prepare_handoff
+        return prepare_handoff(runtime, user, team_id, project_id, task_id,
+                               str(payload.previous_basis_id), str(payload.session_id),
+                               str(payload.request_id), payload.handoff_digest, local=payload)
 
     @router.post(root + '/environment/handoff-preview')
     def handoff_preview(team_id: int, project_id: int, task_id: int, payload: HandoffPreviewInput,

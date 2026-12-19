@@ -114,7 +114,8 @@ def _manifest(files):
     return {path: [mode, hashlib.sha256(body).hexdigest()] for path, (mode, body) in files.items()}
 
 
-def prepare_handoff(runtime, actor, team, project, task, previous, session_id, request_id=None, confirmation=None):
+def prepare_handoff(runtime, actor, team, project, task, previous, session_id, request_id=None, confirmation=None,
+                    *, local=None):
     """確認と確定で同じ証跡を再計算し、受付後の不明な結果は照会だけに限定する。"""
     import json
     from uuid import uuid4
@@ -129,6 +130,12 @@ def prepare_handoff(runtime, actor, team, project, task, previous, session_id, r
 
     service, prov = runtime.service, runtime.provisioner
     db = service.db
+    local_digest = None
+    if local is not None:
+        from app import local_files
+        if hasattr(local, 'export_id'):
+            selected = local_files.selection(local)
+            local_digest = local_files.selection_digest(local, selected)
     if not isinstance(runtime.sessions, SnapshotEditingSessions) or not isinstance(prov, WorkspaceProvisioner):
         raise TaskReviewError('HANDOFF_UNAVAILABLE')
     with service.session_factory(project) as git:
@@ -137,7 +144,8 @@ def prepare_handoff(runtime, actor, team, project, task, previous, session_id, r
         if request_id:
             existing = operations.filter_by(request_id=request_id).first()
             if existing:
-                if (not existing.handoff_record or json.loads(existing.handoff_record)['digest'] != confirmation
+                record = json.loads(existing.handoff_record) if existing.handoff_record else {}
+                if (not record or record.get('digest') != confirmation or record.get('local_digest') != local_digest
                         or (existing.team_id, existing.project_id, existing.task_id, existing.previous_basis_id,
                             existing.editing_session_id) != (team, project, task, previous, session_id)):
                     raise TaskReviewError('ENVIRONMENT_REQUEST_CONFLICT')
@@ -155,37 +163,78 @@ def prepare_handoff(runtime, actor, team, project, task, previous, session_id, r
         old, target = service._basis(git, actor, previous)
 
         def read_saved():
+            if local is not None:
+                from app.task_review_api import require_current_editor_password, require_editor_available
+                require_current_editor_password(db, old.workspace_id, old.source_generation)
+                require_editor_available(db, old.workspace_id)
             session = runtime.sessions.verify(target, session_id, old.source_generation)
             if (session.basis_id, session.workspace_id) != (previous, old.workspace_id):
                 raise TaskReviewError('EDIT_SESSION_UNVERIFIED')
             return service.workspaces.saved_snapshot(old, session_id)
 
-        source, integration, head = _integrated(service, git, actor, old, target)
+        # 初回提出前のみ、正式な作業基準を起点にできる。収集履歴があれば
+        # 既存の承認・統合証跡の検証を省略しない。
+        if local is not None and not db.query(m.WorkCaptureBinding).filter_by(basis_id=previous).first():
+            source = integration = None
+            head = git.main_commit()
+            origin = old.base_commit
+            if (db.query(m.ChangeRequestIntegration).filter_by(project_id=project, status='PREPARED').first()
+                    or git.run('merge-base', origin, head).strip() != origin.encode()):
+                raise TaskReviewError('HANDOFF_CONFLICT')
+        else:
+            source, integration, head = _integrated(service, git, actor, old, target)
+            origin = integration.main_after
         saved = read_saved()
         prefix = old.folder_path + '/'
         baseline = checked_files(git, head)
-        integrated = baseline if head == integration.main_after else checked_files(git, integration.main_after)
+        integrated = baseline if head == origin else checked_files(git, origin)
         prior = {p[len(prefix):]: v for p, v in integrated.items() if p.startswith(prefix) and eligible(p[len(prefix):])}
-        captured = checked_files(git, source.commit_id)
-        if captured != {p: ('100644', content) for p, (_, content) in prior.items()}:
-            raise TaskReviewError('HANDOFF_NOT_INTEGRATED')
+        if source:
+            captured = checked_files(git, source.commit_id)
+            if captured != {p: ('100644', content) for p, (_, content) in prior.items()}:
+                raise TaskReviewError('HANDOFF_NOT_INTEGRATED')
+        candidate = saved
+        if local is not None:
+            binding = digest([service._basis_record(old), origin])
+            if local_digest is None:
+                return local_files.export_files(db, old, binding, head, saved, _manifest(saved))
+            receipt = db.get(m.LocalFileExport, str(local.export_id), populate_existing=True)
+            if not receipt or receipt.basis_id != previous or receipt.binding != binding:
+                raise TaskReviewError('LOCAL_EXPORT_INVALID')
+            if receipt.head != head:
+                raise TaskReviewError('HANDOFF_CHANGED')
+            candidate, preview = local_files.merge_selection(json.loads(receipt.manifest), saved, selected)
+            if (prior.keys() - candidate.keys()) - set(local.deletions):
+                raise TaskReviewError('LOCAL_CONFLICT')
         # 不在だけでは削除しない。削除候補は確認画面で明示し、確定時に同じ一覧を再照合する。
-        deleted = sorted(prior.keys() - saved.keys())
+        deleted = sorted(prior.keys() - candidate.keys())
         try:
-            planned = _scoped_plan(old.folder_path, integrated, baseline, saved, deleted)
+            planned = _scoped_plan(old.folder_path, integrated, baseline, candidate, deleted)
         except HandoffConflict:
             raise TaskReviewError('HANDOFF_CONFLICT') from None
+        if local is not None:
+            # 取得時の内容から基準へ戻す編集は、共有側との比較だけでは「変更なし」に
+            # 見える。確認した変更・削除がすべて最終生成物に残る場合だけ受け付ける。
+            for change in preview['changes']:
+                path = change['path']
+                actual = planned.get(prefix + path)
+                if (actual[1] if actual else None) != selected[path]:
+                    raise TaskReviewError('LOCAL_CONFLICT')
         changes = [{'path': p[len(prefix):], 'action': 'delete' if p not in planned else
                     'add' if p not in baseline else 'update'}
                    for p in sorted(planned.keys() | baseline.keys()) if planned.get(p) != baseline.get(p)]
-        if not changes:
+        if not changes and local is None:
             raise TaskReviewError('HANDOFF_NO_CHANGES')
         evidence = dict(basis=previous, workspace=old.workspace_id, generation=old.source_generation,
-                        submission=source.id, integration=integration.operation_id, integrated=integration.main_after,
+                        submission=source.id if source else None, integration=integration.operation_id if integration else None, integrated=origin,
                         head=head, saved=digest(_manifest(saved)), result=digest(_manifest(planned)),
                         baseline=digest(_manifest(baseline)))
+        if local is not None:
+            evidence.update(local_digest=local_digest, export_id=receipt.id, session=session_id)
         token = digest(evidence)
         if not request_id:
+            if local is not None:
+                return dict(preview, handoff_digest=token)
             return {'handoff_digest': token, 'changes': changes}
         if token != confirmation:
             raise TaskReviewError('HANDOFF_CHANGED')
