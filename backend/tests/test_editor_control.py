@@ -69,7 +69,7 @@ class EditorControlTests(unittest.TestCase):
         self.project_id = self.request("POST", json={"name": "Editor project"}).json()["id"]
         self.editor = f"{self.url}/{self.project_id}/editor"
         # 外部Firebase通信だけを代替する。HTTP認証とUID/DB/所属の解決は実装を通す。
-        verifier = patch("app.editor_access.auth.verify_id_token", side_effect=lambda token, **kw: self.decode_token(token))
+        verifier = patch("app.editor_access.auth.verify_id_token", side_effect=self.decode_token)
         self.strict_auth = verifier.start()
         self.addCleanup(verifier.stop)
 
@@ -143,17 +143,41 @@ class EditorControlTests(unittest.TestCase):
             self.strict_auth.assert_called_once_with("member", check_revoked=True)
         self.assertEqual(self.request("GET", self.editor, uid="owner").status_code, 200)
 
-    def test_legacy_authentication_error_is_sanitized_without_changing_verification_mode(self):
-        # 共通authオブジェクトを共有しても、新旧のDependsは別々の検証関数を使用する。
-        for error in (ValueError("private-token /server/private-key https://private-endpoint"), OSError("private-connection")):
+    def test_common_auth_rejects_invalid_revoked_disabled_and_deleted(self):
+        from firebase_admin import auth
+        for error in (auth.InvalidIdTokenError("private"), auth.ExpiredIdTokenError("private", None),
+                      auth.RevokedIdTokenError("private"), auth.UserDisabledError("private"),
+                      auth.UserNotFoundError("private")):
             for url in ("/api/me", "/api/teams", self.url):
-                with patch("app.firebase.auth.verify_id_token", side_effect=error) as verifier:
+                with self.subTest(error=type(error).__name__, url=url), patch(
+                    "app.firebase.auth.verify_id_token", side_effect=error
+                ) as verifier:
                     response = self.request("GET", url)
                     self.assertEqual(response.status_code, 401)
                     self.assertEqual(response.headers["www-authenticate"], "Bearer")
                     self.assertEqual(response.json(), {"detail": "Invalid or expired authentication token"})
-                    self.assertNotIn("private", response.text)
-                    verifier.assert_called_once_with("member")  # 既存APIへcheck_revokedを追加しない。
+                    verifier.assert_called_once_with("member", check_revoked=True)
+
+    def test_common_auth_unavailable_never_retries_or_exposes_details(self):
+        from firebase_admin import auth, exceptions
+        for error in (auth.CertificateFetchError("private", None), OSError("private"),
+                      exceptions.PermissionDeniedError("private"), RuntimeError("private")):
+            with self.subTest(error=type(error).__name__), patch(
+                "app.firebase.auth.verify_id_token", side_effect=error
+            ) as verifier:
+                response = self.request("GET", "/api/me")
+                self.assertEqual(response.status_code, 503)
+                self.assertNotIn("www-authenticate", response.headers)
+                self.assertEqual(response.json(), {"detail": "Authentication service unavailable"})
+                verifier.assert_called_once_with("member", check_revoked=True)
+
+    def test_common_auth_checks_uid_and_recovers_with_fresh_token(self):
+        for claims in (None, {}, {"uid": ""}, {"uid": 1}):
+            with patch("app.firebase.auth.verify_id_token", return_value=claims):
+                self.assertEqual(self.request("GET", "/api/me").status_code, 401)
+        self.strict_auth.reset_mock()
+        self.assertEqual(self.request("GET", "/api/me").status_code, 200)
+        self.strict_auth.assert_called_once_with("member", check_revoked=True)
         self.assertEqual(self.request("GET", self.url).status_code, 200)
         self.assertEqual(self.request("GET", self.editor).status_code, 200)
 

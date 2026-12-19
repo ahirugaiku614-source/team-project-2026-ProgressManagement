@@ -195,9 +195,12 @@ class RegistrationAPITests(unittest.TestCase):
         )
 
     @staticmethod
-    def decode_token(token):
+    def decode_token(token, *, check_revoked):
+        if check_revoked is not True:
+            raise AssertionError("失効確認が無効です")
         if token == "invalid":
-            raise ValueError("Invalid token")
+            from firebase_admin.auth import InvalidIdTokenError
+            raise InvalidIdTokenError("Invalid token")
 
         return {"uid": token}
 

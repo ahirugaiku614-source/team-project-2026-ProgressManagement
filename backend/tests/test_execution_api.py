@@ -38,7 +38,7 @@ class ExecutionAPITests(unittest.TestCase):
         """既存fixturesの独立DBに合成Projectを作り、失効確認付き検証器を代替する。"""
         fixtures.ProjectAPITests.setUp(self)
         self.project_id = self.request("POST", json={"name": "Execution project"}).json()["id"]
-        verifier = patch("app.editor_access.auth.verify_id_token", side_effect=lambda token, **kw: self.decode_token(token))
+        verifier = patch("app.editor_access.auth.verify_id_token", side_effect=self.decode_token)
         self.verifier = verifier.start()
         self.addCleanup(verifier.stop)
         self.worker = ResultWorker(ExecutionResponse(status="completed", stdout="Hello\n", stderr="", exit_code=0, execution_time_ms=12))
