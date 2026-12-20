@@ -14,6 +14,7 @@ import os
 from pathlib import Path, PurePosixPath
 import secrets
 import signal
+import stat
 import subprocess
 import re
 import sys
@@ -95,6 +96,10 @@ class DockerRuntimeExecutor:
         self.settings = dict(settings)
         self.runner = runner
         self._monotonic=monotonic
+        self.lookup_probe = None
+        if settings.get('lookup_probe_process') is True:
+            from app.lookup_probe import ProbeProcess
+            self.lookup_probe = ProbeProcess(settings['lookup_client_pin'])
         self.prefix = validate_container_name(settings.get('container_prefix', 'phase1-auto'))
         self.network = validate_container_name(settings['docker_network'])
         self.editor_image = str(settings.get('standard_editor_image', 'team-editor-standard:4.145.2-r1'))
@@ -166,10 +171,68 @@ class DockerRuntimeExecutor:
         fields=('workspace_id','basis_id','member_id','team_id','project_id','task_id','source_generation')
         return hashlib.sha256(json.dumps({k:req[k] for k in fields},sort_keys=True).encode()).hexdigest()
 
-    @bounded_runtime(8,rpc_seconds=10)
-    def lookup(self,req):
-        """失敗/切断後の読取り照会。起動・設定生成・ファイル変更は行わない。"""
-        return self._lookup_runtime(req)
+    def lookup(self, req):
+        """実行結果不明時も、既存の証拠だけを読む。"""
+        return self.lookup_and_reply(req, lambda runtime: runtime)
+
+    @bounded_runtime(8, rpc_seconds=10)
+    def lookup_and_reply(self, req, reply):
+        """照会ごとに監視し、署名生成後の最終照合まで応答を公開しない。"""
+        ws = str(UUID(req['workspace_id']))
+        proof = self.routes_file.parent / 'provisioning-receipts' / (ws + '.json')
+        paths = (self.routes_file, proof)
+        fd = None
+        try:
+            try:
+                before = self._lookup_revision(paths)
+            except FileNotFoundError:
+                return reply(None)
+            if sys.platform == 'linux':
+                # 同じ内容・inodeへの復元も検出。監視不能やキューあふれは拒否する。
+                import ctypes
+                libc = ctypes.CDLL(None)
+                fd = libc.inotify_init1(os.O_NONBLOCK | os.O_CLOEXEC)
+                if fd < 0:
+                    fd = None
+                    raise ProviderUnavailable('Lookup watch unavailable')
+                # IN_DONT_FOLLOW | IN_DELETE_SELF | IN_MOVE_SELF
+                move = 0x02000C00
+                for path in paths:
+                    # 親自体の差替え、および対象の書込み・属性変更・置換を監視する。
+                    for item, mask in ((path.parent, move), (path, move | 0x06)):
+                        if libc.inotify_add_watch(fd, os.fsencode(item), mask) < 0:
+                            raise ProviderUnavailable('Lookup watch unavailable')
+                if before != self._lookup_revision(paths):
+                    raise ProviderUnavailable('Lookup evidence changed')
+            result = reply(self._lookup_runtime(req))
+            if before != self._lookup_revision(paths):
+                raise ProviderUnavailable('Lookup evidence changed')
+            if fd is not None:
+                try:
+                    os.read(fd, 4096)
+                except BlockingIOError:
+                    return result
+                raise ProviderUnavailable('Lookup evidence changed')
+            return result
+        except OSError as exc:
+            raise ProviderUnavailable('Lookup evidence unavailable') from exc
+        finally:
+            if fd is not None:
+                os.close(fd)
+
+    @staticmethod
+    def _lookup_revision(paths):
+        result = []
+        for path in paths:
+            parent = path.parent.lstat()
+            if not stat.S_ISDIR(parent.st_mode):
+                raise ProviderUnavailable('Invalid lookup directory')
+            s = path.lstat()
+            if not stat.S_ISREG(s.st_mode):
+                raise ProviderUnavailable('Invalid lookup file')
+            result.append((parent.st_dev, parent.st_ino, s.st_dev, s.st_ino,
+                           s.st_ctime_ns, s.st_mtime_ns, s.st_size))
+        return tuple(result)
 
     @bounded_runtime(8)
     def _lookup_runtime(self, req, *, stopped_editor_id=None):
@@ -181,6 +244,10 @@ class DockerRuntimeExecutor:
         if result.returncode!=0:return None
         rows=json.loads(result.stdout)
         if len(rows)!=2:return None
+        warm = getattr(self, 'lookup_probe', None) is not None and req.get('operation') == 'LOOKUP'
+        if warm:
+            from app.lookup_probe import running_pair
+            before = running_pair(rows, names)
         uid=self._member_uid(req['member_id'])
         editor_image = rows[0].get('Config', {}).get('Image')
         if not editor_image or editor_image not in (self.editor_image, self.settings.get('editor_image')):
@@ -201,13 +268,19 @@ class DockerRuntimeExecutor:
                     or row['Config'].get('Labels',{}).get('team.provisioning.binding')!=self._binding(req)
                     or row.get('HostConfig',{}).get('ReadonlyRootfs') is not True):return None
         upstream=f'ws://{self._request_alias(req)}:8080'
-        if not self.routes_file.exists() or json.loads(self.routes_file.read_text()).get(ws)!=upstream:return None
+        try:
+            routes = self.routes_file.read_bytes()
+        except FileNotFoundError:
+            return None
+        if json.loads(routes).get(ws)!=upstream:return None
         endpoint=str(PurePosixPath(self.backend_collector_sockets_root)/ws/'socket'/'collect.sock')
         runtime=ProvisionedRuntime(validate_internal_upstream(upstream),validate_internal_socket_path(endpoint),names[0])
         proof=self.routes_file.parent/'provisioning-receipts'/f'{ws}.json'
-        if not proof.exists():return None
         # routeファイルだけではreload完了の証拠にならない。全処理後の完了記録も照合する。
-        data=private_bytes(str(proof),4096) if sys.platform=='linux' else proof.read_bytes()
+        try:
+            data = private_bytes(str(proof),4096) if sys.platform=='linux' else proof.read_bytes()
+        except FileNotFoundError:
+            return None
         if json.loads(data)!=self._receipt_body(req,runtime,editor_image):return None
         if 'editor_password' in req:
             PasswordNetwork(self).topology(req, stopped_editor_id=stopped_editor_id)
@@ -216,6 +289,14 @@ class DockerRuntimeExecutor:
                 return None
         else:
             self._await_readiness(req,runtime,editor_image)
+            if warm:
+                after = json.loads(self._run_docker(['inspect', *names]).stdout)
+                if running_pair(after, names) != before:
+                    raise ProviderUnavailable('Collector or Editor changed during readiness')
+        # 内部照会でも、準備確認前後の経路と完了記録の内容が一致すること。
+        current = private_bytes(str(proof),4096) if sys.platform=='linux' else proof.read_bytes()
+        if current != data or self.routes_file.read_bytes() != routes:
+            raise ProviderUnavailable('Lookup evidence changed during readiness')
         return runtime
 
     @staticmethod
@@ -541,6 +622,9 @@ print('READY',end='')
             request['recovery_request'] = req['request_id']
         if req.get('operation') in ('CLEANUP_INSPECT', 'CLEANUP_APPLY'):
             request['cleanup'] = [req['operation_id'], req['request_id']]
+        probe = getattr(self, 'lookup_probe', None)
+        if probe is not None and req.get('operation') == 'LOOKUP':
+            return probe.check(self, script, request)
         args=['docker','exec','-i',self.readiness_client_container,'python','-B','-c',script,self.readiness_client_settings]
         # Bound launch and imports separately from the two-second probe budget.
         started = time.monotonic()
@@ -1137,7 +1221,13 @@ def serve_provisioner(server):
 
     for signum in (signal.SIGTERM, signal.SIGINT):
         signal.signal(signum, request_stop)
-    server.serve(lambda: stopped, interruptible_accept=True)
+    try:
+        server.serve(lambda: stopped, interruptible_accept=True)
+    finally:
+        executor = getattr(getattr(server, 'handler', None), 'executor', None)
+        probe = getattr(executor, 'lookup_probe', None)
+        if probe is not None:
+            probe.close()
 
 
 if __name__ == '__main__':

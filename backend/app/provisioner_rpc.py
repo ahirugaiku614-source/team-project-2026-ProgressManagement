@@ -260,13 +260,19 @@ class ProvisionerRPCServer:
                 'container_name': validate_container_name(runtime.container_name),
             }
         elif op == 'LOOKUP':
-            # 実行結果不明時も、新しい配備を開始せず既存の証拠だけを読む。
-            runtime=self.executor.lookup(req)
-            payload={'workspace_id':req['workspace_id'],'ready':runtime is not None}
-            if runtime is not None:
-                payload.update(editor_upstream=validate_internal_upstream(runtime.editor_upstream),
-                    collector_endpoint=validate_internal_socket_path(runtime.collector_endpoint),
-                    container_name=validate_container_name(runtime.container_name))
+            # 署名済みフレームの生成まで、実行側の変更監視を継続する。
+            def reply(runtime):
+                payload = {'workspace_id': req['workspace_id'], 'ready': runtime is not None}
+                if runtime is not None:
+                    payload.update(editor_upstream=validate_internal_upstream(runtime.editor_upstream),
+                                   collector_endpoint=validate_internal_socket_path(runtime.collector_endpoint),
+                                   container_name=validate_container_name(runtime.container_name))
+                return self._pack_reply(req, payload)
+
+            guarded = getattr(type(self.executor), 'lookup_and_reply', None)
+            if guarded is not None:
+                return self.executor.lookup_and_reply(req, reply)
+            return reply(self.executor.lookup(req))
         elif op == 'RECOVER':
             self.executor.recover(req)
             payload = {'workspace_id': req['workspace_id'], 'request_id': req['request_id']}
@@ -276,6 +282,10 @@ class ProvisionerRPCServer:
         else:
             self.executor.retire(req)
             payload = {'workspace_id': req['workspace_id'], 'retired': True}
+        return self._pack_reply(req, payload)
+
+    def _pack_reply(self, req, payload):
+        op = req['operation']
         if 'editor_password' in req:
             payload['editor_password'] = {k: req['editor_password'][k] for k in ('request_id', 'version')}
         return pack({'nonce': req['nonce'], 'operation': op, **payload},
