@@ -89,15 +89,17 @@ PR #9の新しいエディタ依存関数は独立して例外を固定401へ変
 {"detail":"Invalid or expired authentication token"}
 ```
 
-既存のverify_id_token呼出し引数、正常時のclaims、401、WWW-Authenticate: Bearerは変更しない。
-既存API全体へcheck_revokedを追加する変更はせず、エディタだけTrueを維持する。
+共通APIもEditorと同様に毎回 check_revoked=True で照会する。正常時のclaimsは維持する。
+共通APIは失効・無効化・削除・不正トークンを401（WWW-Authenticate: Bearer）、
+確認不能を503（Authentication service unavailable）で拒否する。Editor専用APIの固定401は維持する。
 既存クライアントがSDKの生のエラー文へ依存していた場合は本文が変わるが、
 その詳細は公開APIの仕様とせず、認証エラーはHTTPステータスで扱う。
 startup時の資格情報ロードや既存API全体の認証方式の刷新は今回の対象外。
 
-/api/me、/api/teams、Project一覧で内部文字列入りのSDK例外を注入し、固定401・ヘッダー・
-検証モードを確認する。正常な既存APIとエディタAPIも成功することを確認する。
-実Firebase通信を使った失効・障害試験は未実施で、SDKの呼出し境界だけを代替している。
+/api/me、/api/teams、Project一覧で認証拒否の401とヘッダーを確認する。
+/api/meでは通信・権限障害の固定503と再試行がないことも確認する。
+当初の回帰試験はSDK境界の代替のみ。追加検証では独立したFirebase試験プロジェクトで
+利用者無効化・セッション失効時の401、再認証後の200を確認した。通信障害と権限不足は模擬試験。
 
 ## 4. 回帰検証と既存データ保護
 

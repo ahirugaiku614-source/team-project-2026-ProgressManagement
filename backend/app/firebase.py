@@ -24,14 +24,20 @@ def verify_firebase_token(res: HTTPAuthorizationCredentials = Security(security)
     """
     token = res.credentials
     try:
-        # トークンの検証（期限切れや改ざんをチェック）
-        decoded_token = auth.verify_id_token(token)
-        return decoded_token  # 検証成功時にユーザー情報を返す
+        claims = auth.verify_id_token(token, check_revoked=True)
+    except (auth.InvalidIdTokenError, auth.UserDisabledError, auth.UserNotFoundError):
+        # 期限切れ・失効・署名不一致も InvalidIdTokenError に含まれる。
+        claims = None
     except Exception:
-        # SDK例外にはトークン・内部パス・接続先等が含まれる可能性がある。
-        # 既存の検証モード、401、WWW-Authenticateは維持し、本文だけを固定する。
+        # 公開鍵取得・利用者照会・権限の障害では再検証を省略せず、SDKの詳細を返さない。
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail="Authentication service unavailable",
+        ) from None
+    if not isinstance(claims, dict) or not isinstance(claims.get("uid"), str) or not claims["uid"]:
         raise HTTPException(
             status_code=status.HTTP_401_UNAUTHORIZED,
             detail="Invalid or expired authentication token",
             headers={"WWW-Authenticate": "Bearer"},
-        ) from None
+        )
+    return claims
