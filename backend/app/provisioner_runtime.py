@@ -95,6 +95,10 @@ class DockerRuntimeExecutor:
         self.settings = dict(settings)
         self.runner = runner
         self._monotonic=monotonic
+        self.lookup_probe = None
+        if settings.get('lookup_probe_process') is True:
+            from app.lookup_probe import ProbeProcess
+            self.lookup_probe = ProbeProcess(settings['lookup_client_pin'])
         self.prefix = validate_container_name(settings.get('container_prefix', 'phase1-auto'))
         self.network = validate_container_name(settings['docker_network'])
         self.editor_image = str(settings.get('standard_editor_image', 'team-editor-standard:4.145.2-r1'))
@@ -181,6 +185,10 @@ class DockerRuntimeExecutor:
         if result.returncode!=0:return None
         rows=json.loads(result.stdout)
         if len(rows)!=2:return None
+        warm = getattr(self, 'lookup_probe', None) is not None and req.get('operation') == 'LOOKUP'
+        if warm:
+            from app.lookup_probe import running_pair
+            before = running_pair(rows, names)
         uid=self._member_uid(req['member_id'])
         editor_image = rows[0].get('Config', {}).get('Image')
         if not editor_image or editor_image not in (self.editor_image, self.settings.get('editor_image')):
@@ -216,6 +224,10 @@ class DockerRuntimeExecutor:
                 return None
         else:
             self._await_readiness(req,runtime,editor_image)
+            if warm:
+                after = json.loads(self._run_docker(['inspect', *names]).stdout)
+                if running_pair(after, names) != before:
+                    raise ProviderUnavailable('Collector or Editor changed during readiness')
         return runtime
 
     @staticmethod
@@ -541,6 +553,9 @@ print('READY',end='')
             request['recovery_request'] = req['request_id']
         if req.get('operation') in ('CLEANUP_INSPECT', 'CLEANUP_APPLY'):
             request['cleanup'] = [req['operation_id'], req['request_id']]
+        probe = getattr(self, 'lookup_probe', None)
+        if probe is not None and req.get('operation') == 'LOOKUP':
+            return probe.check(self, script, request)
         args=['docker','exec','-i',self.readiness_client_container,'python','-B','-c',script,self.readiness_client_settings]
         # Bound launch and imports separately from the two-second probe budget.
         started = time.monotonic()
@@ -1137,7 +1152,13 @@ def serve_provisioner(server):
 
     for signum in (signal.SIGTERM, signal.SIGINT):
         signal.signal(signum, request_stop)
-    server.serve(lambda: stopped, interruptible_accept=True)
+    try:
+        server.serve(lambda: stopped, interruptible_accept=True)
+    finally:
+        executor = getattr(getattr(server, 'handler', None), 'executor', None)
+        probe = getattr(executor, 'lookup_probe', None)
+        if probe is not None:
+            probe.close()
 
 
 if __name__ == '__main__':
