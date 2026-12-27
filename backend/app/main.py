@@ -5,6 +5,10 @@ from fastapi.exception_handlers import request_validation_exception_handler
 from fastapi.responses import JSONResponse
 from sqlalchemy.orm import Session
 from app.firebase import verify_firebase_token
+from app.avatars import avatar_response, store_avatar, avatar_path
+from fastapi import Request
+from uuid import UUID
+from starlette.concurrency import run_in_threadpool
 from app.db.database import engine, get_db, Base, create_startup_tables
 import app.models as models
 import app.schemas as schemas
@@ -45,6 +49,7 @@ app.add_middleware(
     allow_credentials=True,
     allow_methods=["*"],
     allow_headers=["*"],
+    expose_headers=["X-Avatar-Version"],
 )
 
 
@@ -64,8 +69,7 @@ def get_or_create_current_user(
     firebase_uid = current_user.get("uid")
     email = current_user.get("email")
     
-    # name がトークンに存在しない場合のデフォルト値設定
-    name = current_user.get("name") or (email.split("@")[0] if email else "User")
+    name = current_user.get("name") or None
 
     # DBから既存ユーザーを検索
     user = db.query(models.User).filter(models.User.firebase_uid == firebase_uid).first()
@@ -82,6 +86,46 @@ def get_or_create_current_user(
         db.refresh(user)
 
     return user
+
+@app.patch("/api/me", response_model=schemas.UserResponse)
+def update_profile(
+    profile: schemas.ProfileUpdate,
+    user: models.User = Depends(get_or_create_current_user),
+    db: Session = Depends(get_db),
+):
+    user.name = profile.name
+    db.commit()
+    db.refresh(user)
+    return user
+
+
+@app.get("/api/users/{user_id}/avatar")
+def read_avatar(user_id: int, user: models.User = Depends(get_or_create_current_user),
+                db: Session = Depends(get_db)):
+    member = models.TeamMember
+    if user_id != user.id:
+        teams = db.query(member.team_id).filter(member.user_id == user.id)
+        if not db.query(member).filter(member.user_id == user_id, member.team_id.in_(teams)).first():
+            raise HTTPException(403, "この画像を閲覧できません。")
+    return avatar_response(user_id)
+
+
+@app.put("/api/me/avatar")
+async def upload_avatar(request: Request, version: UUID,
+                        user: models.User = Depends(get_or_create_current_user)):
+    data = bytearray()
+    async for chunk in request.stream():
+        if len(data) + len(chunk) > 5 * 1024 * 1024:
+            raise HTTPException(413, "画像サイズは5MB以下にしてください。")
+        data.extend(chunk)
+    return await run_in_threadpool(store_avatar, user.id, data, request.headers.get("content-type"), version)
+
+
+@app.delete("/api/me/avatar", status_code=204)
+def reset_avatar(user: models.User = Depends(get_or_create_current_user)):
+    avatar_path(user.id).unlink(missing_ok=True)
+    return Response(status_code=204)
+
 
 # --- タスク作成 (POST /api/tasks) ---
 @app.post("/api/tasks", response_model=schemas.TaskResponse)

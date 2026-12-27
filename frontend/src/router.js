@@ -103,6 +103,11 @@ router.beforeEach(async (to) => {
     return true
   }
 
+  // 確認失敗後の遷移では同じAPIを待たずに再確認ボタンを表示する
+  if (to.name === 'ProjectRegister' && to.query.checkError === '1') {
+    return true
+  }
+
   try {
     // ユーザーがプロジェクトを登録しているか確認
     const hasProjects = await checkUserHasProjects(currentUser)
@@ -113,7 +118,7 @@ router.beforeEach(async (to) => {
     }
 
     // プロジェクトがある場合は登録画面からホームへ
-    if (hasProjects && to.name === 'ProjectRegister') {
+    if (hasProjects && to.name === 'ProjectRegister' && to.query.mode !== 'add') {
       return { name: 'Home' }
     }
 

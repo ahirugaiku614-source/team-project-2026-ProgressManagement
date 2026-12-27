@@ -476,7 +476,7 @@
 
 <script setup>
 import { ref, computed, onMounted } from 'vue'
-import { useRouter } from 'vue-router'
+import { useRouter, useRoute } from 'vue-router'
 
 import {
   getCurrentUser,
@@ -494,6 +494,7 @@ import {
 } from '../services/taskApi'
 
 const router = useRouter()
+const route = useRoute()
 
 // APIから取得するデータ
 const currentUser = ref(null)
@@ -657,7 +658,7 @@ async function fetchTasks() {
 }
 
 // チーム情報を取得する内部処理
-async function fetchTeam() {
+async function fetchTeam(initialProjectId) {
   projects.value = []
   members.value = []
   tasks.value = []
@@ -673,7 +674,8 @@ async function fetchTeam() {
   projects.value = projectList
   members.value = memberList
 
-  projectId.value = projects.value[0]?.id ?? null
+  projectId.value = projects.value.find(project => String(project.id) === initialProjectId)?.id
+    ?? projects.value[0]?.id ?? null
 
   await fetchTasks()
 }
@@ -687,9 +689,17 @@ async function initialize() {
     currentUser.value = await getCurrentUser()
     teams.value = await getTeams()
 
-    teamId.value = teams.value[0]?.id ?? null
-
-    await fetchTeam()
+    const query = route.query
+    teamId.value = teams.value.find(team => String(team.id) === query.teamId)?.id
+      ?? teams.value[0]?.id ?? null
+    if (query.today === '1') goToday()
+    await fetchTeam(query.projectId)
+    if (query.taskId && String(teamId.value) === query.teamId && String(projectId.value) === query.projectId) {
+      const task = tasks.value.find(item => String(item.id) === query.taskId)
+      busy.value = false
+      if (task) openEdit(task)
+      else errorMessage.value = '指定されたタスクを表示できません。'
+    }
   } catch (error) {
     console.error(error)
     errorMessage.value = error.message

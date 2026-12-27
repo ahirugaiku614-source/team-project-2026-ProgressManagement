@@ -9,6 +9,7 @@ let cachedProjectStatus = null;
 // API通信
 async function apiRequest(url, token, options = {}) {
   const response = await fetch(`${API_BASE_URL}${url}`, {
+    signal: AbortSignal.timeout(10000),
     ...options,
     headers: {
       Authorization: `Bearer ${token}`,

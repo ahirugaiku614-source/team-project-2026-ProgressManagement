@@ -4,10 +4,16 @@
     <h2>{{ isSignUp ? '新規アカウント登録' : 'ログイン' }}</h2>
 
     <form @submit.prevent="handleSubmit" class="auth-form">
+      <div v-if="isSignUp" class="form-group">
+        <label for="auth-name">名前</label>
+        <input id="auth-name" v-model="name" required autocomplete="name"
+          placeholder="1〜50文字" :disabled="isLoading" />
+      </div>
       <div class="form-group">
         <label for="auth-email">メールアドレス</label>
         <input
           id="auth-email"
+          :disabled="!!createdUid || isLoading"
           type="email"
           v-model="email"
           required
@@ -16,7 +22,7 @@
         />
       </div>
 
-      <div class="form-group">
+      <div v-if="!createdUid" class="form-group">
         <label for="auth-password">パスワード</label>
         <input
           id="auth-password"
@@ -33,13 +39,16 @@
           isLoading
             ? '処理中...'
             : isSignUp
-              ? '新規登録'
+              ? (createdUid ? '名前の保存を再試行' : '新規登録')
               : 'ログイン'
         }}
       </button>
     </form>
 
-    <div class="toggle-mode">
+    <button v-if="createdUid" :disabled="isLoading" @click="router.replace('/')">
+      名前を後で設定して続ける
+    </button>
+    <div v-else class="toggle-mode">
       <button
         type="button"
         @click="isSignUp = !isSignUp"
@@ -63,6 +72,7 @@
 import { ref } from 'vue'
 import { useRouter } from 'vue-router'
 import { auth } from '../firebase'
+import { validateName, saveName } from '../services/taskApi'
 
 import {
   createUserWithEmailAndPassword,
@@ -72,6 +82,8 @@ import {
 const router = useRouter()
 
 const email = ref('')
+const name = ref('')
+const createdUid = ref('')
 const password = ref('')
 const isSignUp = ref(false)
 const isLoading = ref(false)
@@ -85,12 +97,23 @@ const handleSubmit = async () => {
 
   try {
     if (isSignUp.value) {
-      // 新規アカウント登録
-      await createUserWithEmailAndPassword(
-        auth,
-        email.value,
-        password.value
-      )
+      try {
+        validateName(name.value)
+      } catch (error) {
+        errorMessage.value = error.message
+        return
+      }
+      if (!createdUid.value) {
+        const { user } = await createUserWithEmailAndPassword(auth, email.value, password.value)
+        createdUid.value = user.uid
+        password.value = ''
+      }
+      try {
+        await saveName(name.value, createdUid.value)
+      } catch (error) {
+        errorMessage.value = 'アカウントは作成済みです。名前の保存を確認できません。' + error.message
+        return
+      }
     } else {
       // ログイン
       await signInWithEmailAndPassword(
