@@ -1,6 +1,6 @@
 
 <template>
-  <div class="home-container" :class="{ 'communication-collapsed': communicationCollapsed }">
+  <div class="home-container">
 
     <!-- 左側ナビゲーション -->
     <aside class="left-panel">
@@ -18,74 +18,29 @@
           ホーム
         </button>
 
-        <button class="nav-button"
-          @click="goToSchedule">
-          <span class="nav-icon">▦</span>
-          本日の作業
-        </button>
-
-        <div class="today-label">
-          {{ todayLabel }}
-        </div>
-
-        <button class="nav-button"
-          @click="goToSchedule">
-          <span class="nav-icon">◷</span>
-          期限が近いタスク
-        </button>
-
-        <!-- 最も近い期限 -->
-        <div class="deadline-card"
-          @click="goToSchedule"
-          role="button"
-          tabindex="0"
-          @keydown.enter="goToSchedule"
-          @keydown.space.prevent="goToSchedule">
-
-          <span class="muted">期限が最も近いもの</span>
-
-          <span v-if="taskLoading">
-            取得中...
-          </span>
-
-          <span v-else-if="taskError">
-            取得できませんでした
-          </span>
-
-          <template v-else-if="nearestTask">
-            <strong>{{ nearestTask.title }}</strong>
-
-            <small>
-              {{ nearestTask.projectName }}
-            </small>
-
-            <small>
-              期限：{{ nearestTask.due_date }}
-            </small>
-
-            <span :class="{
-              overdue: remainingDays(nearestTask.due_date) < 0
-            }">
-              {{ deadlineLabel(nearestTask.due_date) }}
+        <section class="deadlines" aria-labelledby="deadline-heading">
+          <h2 id="deadline-heading">期限が近いタスク</h2>
+          <p v-if="taskLoading" class="muted">取得中...</p>
+          <p v-else-if="taskError" class="overdue">タスクを取得できませんでした</p>
+          <p v-else-if="!nearestTasks.length" class="muted">期限付きの未完了タスクはありません</p>
+          <button v-for="task in nearestTasks" v-else
+            :key="task.teamId + '-' + task.id"
+            class="deadline-item"
+            @click="openTask(task)">
+            <strong :title="task.title">{{ task.title }}</strong>
+            <span class="muted" :title="task.projectName">{{ task.projectName }}</span>
+            <span class="deadline-date" :class="task.urgency">
+              <time :datetime="task.due_date">{{ task.due_date }}</time>
+              <b>{{ deadlineLabel(task.due_date) }}</b>
             </span>
-          </template>
-
-          <small v-else>
-            期限付きの未完了タスクはありません
-          </small>
-
-        </div>
-
-        <button class="nav-button"
-          @click="goToSchedule">
-          <span class="nav-icon">▤</span>
-          期限が近いプロジェクト
-        </button>
+          </button>
+          <button class="all-tasks" @click="goToSchedule">すべてのタスクを確認する</button>
+        </section>
 
         <div class="nav-divider"></div>
 
         <button class="nav-button"
-          @click="goToCodeSharing">
+          @click="showProjects = true">
           <span class="nav-icon">▱</span>
           プロジェクト一覧
         </button>
@@ -105,6 +60,13 @@
       </nav>
 
       <div class="bottom-buttons">
+        <button class="nav-button" @click="showProfile = true">
+          <svg class="nav-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" aria-hidden="true">
+            <circle cx="12" cy="7" r="4"/>
+            <path d="M4 21a8 8 0 0 1 16 0Z"/>
+          </svg>
+          プロフィール
+        </button>
 
         <button class="nav-button"
           @click="showSettings = true">
@@ -126,7 +88,6 @@
 
     </aside>
 
-
     <!-- 中央コンテンツ -->
     <main class="center-panel">
 
@@ -135,7 +96,13 @@
 
         <div class="panel-header">
 
-          <h2>自分の担当作業</h2>
+          <div class="my-task-actions">
+            <h2>自分の担当作業</h2>
+            <button class="outline-button" :disabled="taskLoading || !unfinishedTasks.length"
+              @click="openAction('complete')">完了</button>
+            <button class="outline-button" :disabled="taskLoading || !myTasks.length"
+              @click="openAction('note')">補足</button>
+          </div>
 
           <button class="outline-button"
             @click="loadMyTasks"
@@ -217,7 +184,11 @@
       <!-- チーム全体の進捗 -->
       <section class="panel team-progress-panel">
         <div class="panel-header">
-          <h2>チーム全体の進捗</h2>
+          <h2 v-if="activeProject" class="project-heading" :title="headingText">
+            <span>{{ activeProject.name }}の全体進捗</span>
+            <small>{{ deadlineText }}</small>
+          </h2>
+          <h2 v-else>チーム全体の進捗</h2>
           <button class="outline-button" @click="loadMyTasks" :disabled="taskLoading">
             ↻ 最新情報を取得
           </button>
@@ -292,7 +263,7 @@
 
         <div v-else class="task-list">
 
-          <div v-for="task in myTasks.slice(0, 4)"
+          <div v-for="task in myTasks"
             :key="`${task.teamId}-${task.id}`"
             class="task-row">
 
@@ -349,7 +320,10 @@
 
       </section>
 
+    </main>
 
+    <!-- 右側チーム情報 -->
+    <aside class="right-panel" :class="{ collapsed: communicationCollapsed }">
       <!-- メンバー欄 -->
       <section class="panel member-panel">
 
@@ -364,7 +338,7 @@
           </h2>
 
           <button class="outline-button"
-            @click="addMember">
+            :disabled="!selectedTeam || memberLoading || !!memberError" @click="addMember">
 
             ＋ メンバーを追加
 
@@ -372,6 +346,16 @@
 
         </div>
 
+        <div class="team-selectors">
+          <label>チーム
+            <select v-model="selectedTeamId" @change="onTeamScopeChange" :disabled="taskLoading">
+              <option v-for="team in availableTeams" :key="team.id" :value="String(team.id)">{{ team.name }}</option>
+            </select>
+          </label>
+          <label v-if="selectedTeam?.invite_code">招待コード
+            <input readonly :value="selectedTeam.invite_code" @click="$event.target.select()" />
+          </label>
+        </div>
         <div class="member-list">
 
           <div v-for="member in members.slice(0, 4)"
@@ -379,7 +363,7 @@
             class="member-item">
 
             <div class="member-avatar">
-              {{ (member.name || '?').charAt(0) }}
+              <UserAvatar :id="member.userId">{{ (member.name || '?').charAt(0) }}</UserAvatar>
             </div>
 
             <div class="member-info">
@@ -416,25 +400,19 @@
         </small>
 
       </section>
-
-    </main>
-
-
-    <!-- 右側チーム情報 -->
-    <aside class="right-panel" :class="{ collapsed: communicationCollapsed }">
-      <ActivityPanel :activities="recentActivities" />
       <CommunicationPanel
-        :members="members"
-        :projects="availableProjects"
-        :recent-files="recentFiles"
-        :member-error="memberError"
+        :author-id="currentUser?.id"
+        :projects="selectedTeamProjects"
+        :activities="recentActivities"
+        v-model:project-id="selectedProjectId"
         v-model:collapsed="communicationCollapsed"
         :author-name="currentUser?.name || auth.currentUser?.displayName || auth.currentUser?.email || '自分'"
       />
     </aside>
 
-
     <!-- 設定画面 -->
+    <ProfileModal v-if="showProfile" @close="showProfile = false" @saved="applyProfile" />
+
     <div v-if="showSettings"
       class="modal-overlay"
       @click.self="showSettings = false">
@@ -483,7 +461,9 @@
         </div>
         <div class="member-modal-list">
           <div v-for="member in members" :key="`modal-${member.id}`" class="member-item">
-            <div class="member-avatar">{{ (member.name || '?').charAt(0) }}</div>
+            <div class="member-avatar">
+              <UserAvatar :id="member.userId">{{ (member.name || '?').charAt(0) }}</UserAvatar>
+            </div>
             <div class="member-info">
               <strong>{{ member.name }}</strong>
               <small>{{ member.role }}</small>
@@ -493,18 +473,71 @@
       </section>
     </div>
 
+    <dialog ref="actionDialog" class="settings-modal action-dialog" aria-labelledby="action-title"
+      @cancel="saving && $event.preventDefault()">
+      <form @submit.prevent="saveAction">
+        <div class="panel-header">
+          <h2 id="action-title">{{ completing ? '担当タスクを完了' : '担当タスクの補足' }}</h2>
+          <button type="button" class="outline-button" :disabled="saving" @click="actionDialog.close()">閉じる</button>
+        </div>
+        <label>担当タスク
+          <select v-model="actionTask" required :disabled="saving" @change="actionError = ''">
+            <option disabled :value="null">タスクを選択</option>
+            <option v-for="task in completing ? unfinishedTasks : myTasks"
+              :key="task.teamId + '-' + task.id" :value="task">
+              {{ task.teamName }} / {{ task.projectName }} / {{ task.title }}
+            </option>
+          </select>
+        </label>
+        <label v-if="!completing">補足（タスクの説明）
+          <textarea v-model="note" rows="5" :disabled="saving || !actionTask"></textarea>
+        </label>
+        <p v-if="actionError" role="alert" class="overdue">{{ actionError }}</p>
+        <button class="primary-button" :disabled="saving || !actionTask">
+          {{ saving ? '保存中…' : completing ? '完了にする' : '補足を保存' }}
+        </button>
+      </form>
+    </dialog>
+
+    <div v-if="selectedTask" class="modal-overlay" @click.self="selectedTask = null">
+      <section class="settings-modal" role="dialog" aria-label="タスク詳細">
+        <div class="panel-header">
+          <h2>{{ selectedTask.title }}</h2>
+          <button class="outline-button" @click="selectedTask = null">閉じる</button>
+        </div>
+        <p>{{ selectedTask.teamName }} / {{ selectedTask.projectName }}</p>
+        <p>{{ STATUS_LABELS[selectedTask.status] }}　期限：{{ selectedTask.due_date }}</p>
+        <p>{{ selectedTask.description }}</p>
+      </section>
+    </div>
+
+    <div v-if="showProjects" class="modal-overlay" @click.self="showProjects = false">
+      <section class="settings-modal" role="dialog" aria-label="参加中のプロジェクト">
+        <div class="panel-header">
+          <h2>参加中のプロジェクト</h2>
+          <button class="outline-button" @click="showProjects = false">閉じる</button>
+        </div>
+        <p v-if="taskLoading">取得中...</p>
+        <p v-else-if="taskError">{{ taskError }}</p>
+        <p v-else-if="!availableProjects.length">プロジェクトはありません。</p>
+        <button v-for="project in availableProjects" :key="project.id" class="nav-button"
+          @click="openSchedule(project.teamId, project.projectId)">
+          {{ project.teamName }} / {{ project.name }}
+        </button>
+      </section>
+    </div>
   </div>
 </template>
 
-
 <script setup>
-import { ref, computed, onMounted } from "vue";
+import { ref, computed, watch, onMounted } from "vue";
 import { useRouter } from "vue-router";
 import { signOut } from "firebase/auth";
 
 import { auth } from "../firebase";
 import CommunicationPanel from "./CommunicationPanel.vue";
-import ActivityPanel from "./ActivityPanel.vue";
+import ProfileModal from "./ProfileModal.vue";
+import UserAvatar from "./UserAvatar.vue";
 
 import {
   getCurrentUser,
@@ -512,6 +545,7 @@ import {
   getProjects,
   getMembers,
   getTasks,
+  updateTask,
   getFiles,
   filterMyTasks,
   calculateProgress,
@@ -526,32 +560,35 @@ const availableTeams = ref([]);
 const allTeamTasks = ref([]);
 const selectedTeamId = ref("");
 const selectedProjectId = ref("");
-const members = ref([]);
+const teamMembers = ref([]);
+const selectedTeam = computed(() => availableTeams.value.find(team => String(team.id) === selectedTeamId.value));
+const members = computed(() => teamMembers.value.filter(member => String(member.teamId) === selectedTeamId.value));
+const showProjects = ref(false);
+const selectedTask = ref(null);
+const failedTeams = ref([]);
 const currentUser = ref(null);
 const taskLoading = ref(false);
 const taskError = ref("");
 const memberLoading = ref(false);
-const memberError = ref("");
+const memberError = computed(() => taskError.value || (failedTeams.value.includes(selectedTeamId.value)
+  ? "メンバー情報を取得できませんでした。" : ""));
 const isLoggingOut = ref(false);
 const showSettings = ref(false);
+const showProfile = ref(false);
+
+function applyProfile(user) {
+  currentUser.value = user;
+  for (const member of teamMembers.value) {
+    if (member.userId === user.id) member.name = user.name;
+  }
+}
 const showMembers = ref(false);
 const communicationCollapsed = ref(false);
 const previewMemberCount = computed(() =>
   members.value.filter(member => member.isPreview).length
 );
-const recentActivities = ref([]);
+
 const recentFiles = ref([]);
-
-
-// 日付
-const todayLabel = computed(() =>
-  new Intl.DateTimeFormat("ja-JP", {
-    month: "long",
-    day: "numeric",
-    weekday: "long"
-  }).format(new Date())
-);
-
 
 // 進捗情報
 const myProgress = computed(() =>
@@ -586,6 +623,19 @@ const teamScopedTasks = computed(() => {
   );
 });
 
+const activeProject = computed(() => selectedTeamProjects.value.find(
+  project => String(project.projectId) === selectedProjectId.value
+));
+
+const deadlineText = computed(() => {
+  const due = teamScopedTasks.value.reduce((last, task) =>
+    task.due_date && task.due_date > last ? task.due_date : last, "");
+  if (!due) return "タスク最終期限：未設定";
+  const [, month, day] = due.split("-").map(Number);
+  return "タスク最終期限：" + month + "月" + day + "日　" + deadlineLabel(due);
+});
+const headingText = computed(() => activeProject.value?.name + "の全体進捗　" + deadlineText.value);
+
 const teamTaskStats = computed(() => ({
   total: teamScopedTasks.value.length,
   todo: teamScopedTasks.value.filter(task => task.status === "TODO").length,
@@ -599,18 +649,21 @@ const teamProgress = computed(() =>
     : 0
 );
 
-
 // 最も期限が近いタスク
-const nearestTask = computed(() =>
+const nearestTasks = computed(() =>
   myTasks.value
     .filter(task =>
       task.status !== "DONE" && task.due_date
     )
     .sort((a, b) =>
       a.due_date.localeCompare(b.due_date)
-    )[0] || null
+    )
+    .slice(0, 3)
+    .map(task => {
+      const days = remainingDays(task.due_date);
+      return { ...task, urgency: days < 0 ? "overdue" : days <= 3 ? "due-soon" : "" };
+    })
 );
-
 
 // 残り日数
 function remainingDays(value) {
@@ -630,7 +683,6 @@ function remainingDays(value) {
   );
 }
 
-
 function deadlineLabel(value) {
 
   const days = remainingDays(value);
@@ -641,7 +693,6 @@ function deadlineLabel(value) {
   return `残り${days}日`;
 }
 
-
 // 既存APIからタスク情報を取得
 async function loadMyTasks() {
 
@@ -650,7 +701,9 @@ async function loadMyTasks() {
   taskLoading.value = true;
   taskError.value = "";
   memberLoading.value = true;
-  memberError.value = "";
+  failedTeams.value = [];
+  teamMembers.value = [];
+  recentFiles.value = [];
 
   try {
 
@@ -671,6 +724,7 @@ async function loadMyTasks() {
           teamId: team.id,
           teamName: team.name,
           projects: projects.map(project => ({
+            ...project,
             id: `${team.id}-${project.id}`,
             projectId: project.id,
             teamId: team.id,
@@ -713,6 +767,9 @@ async function loadMyTasks() {
       selectedProjectId.value = "";
     }
 
+    if (!selectedTeamProjects.value.some(project => String(project.projectId) === selectedProjectId.value)) {
+      selectedProjectId.value = "";
+    }
     myTasks.value = groups
       .flatMap(group => group.tasks)
       .sort((a, b) =>
@@ -725,7 +782,7 @@ async function loadMyTasks() {
     const memberResults = await Promise.allSettled(
       groups.map(group => getMembers(group.teamId))
     );
-    members.value = memberResults.flatMap((result, index) => {
+    teamMembers.value = memberResults.flatMap((result, index) => {
       if (result.status === "rejected") return [];
 
       const team = groups[index];
@@ -734,21 +791,15 @@ async function loadMyTasks() {
         userId: member.user_id,
         teamId: team.teamId,
         teamName: team.teamName,
-        name: member.name || member.email,
+        name: (member.user_id === currentUser.value?.id && currentUser.value.name) || member.name || member.email,
         role: member.role
       }));
     });
 
-    const failedTeams = memberResults
-      .map((result, index) =>
-        result.status === "rejected" ? groups[index].teamName : null
-      )
-      .filter(Boolean);
-
-    if (failedTeams.length) {
-      memberError.value =
-        `メンバー情報を取得できませんでした：${failedTeams.join("、")}`;
-    }
+    failedTeams.value = groups
+      .filter((_, index) => memberResults[index].status === "rejected")
+      .map(group => String(group.teamId));
+    await loadRecentFiles();
 
   } catch (error) {
 
@@ -758,8 +809,7 @@ async function loadMyTasks() {
     allTeamTasks.value = [];
     selectedTeamId.value = "";
     selectedProjectId.value = "";
-    members.value = [];
-    memberError.value = "チーム情報を取得できないため、メンバー情報を表示できません。";
+    teamMembers.value = [];
 
     taskError.value =
       error.message || "担当作業の取得に失敗しました。";
@@ -777,118 +827,49 @@ function onTeamScopeChange() {
   selectedProjectId.value = "";
 }
 
+onMounted(loadMyTasks);
+
 async function loadRecentFiles() {
-  const userKey = auth.currentUser?.uid || "anonymous";
-  const storageKey = `recent-file-history:${userKey}`;
-  let localHistory = [];
-
+  const uid = auth.currentUser?.uid;
+  if (!uid) return;
   try {
-    localHistory = JSON.parse(window.localStorage.getItem(storageKey) || "[]");
-  } catch {
-    localHistory = [];
-  }
-
-  try {
+    const history = JSON.parse(localStorage.getItem("recent-file-history:" + uid) || "[]");
+    if (!Array.isArray(history) || !history.some(file => file?.teamId && file.projectId)) return;
     const files = await getFiles();
-    const serverHistory = files.map(file => ({
-      id: String(file.id),
-      name: file.name,
-      path: "個人ファイル",
-      updatedAt: file.updated_at,
-      userId: userKey,
-      teamId: null,
-      projectId: null
-    }));
-
-    const merged = [...localHistory, ...serverHistory]
-      .filter((file, index, list) =>
-        list.findIndex(item =>
-          item.id === file.id && item.userId === file.userId
-        ) === index
-      )
-      .sort((a, b) =>
-        new Date(b.updatedAt).getTime() - new Date(a.updatedAt).getTime()
-      )
-      .slice(0, 5);
-
-    recentFiles.value = merged;
-    recentActivities.value = merged
-      .filter(file => file.updatedAt)
-      .map(file => ({
-        id: `file-${file.userId}-${file.id}-${file.updatedAt}`,
-        type: "file",
-        action: "ファイルが更新",
-        target: file.name,
-        projectName: file.projectId ? "プロジェクト" : "",
-        updatedAt: file.updatedAt
-      }))
-      .sort((a, b) =>
-        new Date(b.updatedAt).getTime() - new Date(a.updatedAt).getTime()
-      )
-      .slice(0, 20);
+    recentFiles.value = files.flatMap(file => {
+      const entry = history.find(item => item?.userId === uid && String(item.id) === String(file.id));
+      return entry?.teamId && entry.projectId ? [{ ...entry, name: file.name, updatedAt: file.updated_at }] : [];
+    });
   } catch {
-    const fallbackHistory = localHistory
-      .sort((a, b) =>
-        new Date(b.updatedAt).getTime() - new Date(a.updatedAt).getTime()
-      )
-      .slice(0, 5);
-    recentFiles.value = fallbackHistory;
-    recentActivities.value = fallbackHistory.map(file => ({
-      id: `file-${file.userId}-${file.id}-${file.updatedAt}`,
-      type: "file",
-      action: "ファイルが更新",
-      target: file.name,
-      projectName: "",
-      updatedAt: file.updatedAt
-    }));
+    recentFiles.value = [];
   }
 }
 
-function openRecentFile(file) {
-  router.push({
-    name: "Editor",
-    query: {
-      fileId: file.id,
-      ...(file.teamId ? { teamId: file.teamId } : {}),
-      ...(file.projectId ? { projectId: file.projectId } : {})
-    }
-  });
-}
-
-function fileIcon(name) {
-  const extension = name?.split(".").pop()?.toLowerCase();
-  if (extension === "vue") return "V";
-  if (["js", "ts", "jsx", "tsx"].includes(extension)) return "JS";
-  if (["css", "html"].includes(extension)) return extension.toUpperCase();
-  if (["py", "python"].includes(extension)) return "PY";
-  if (["json"].includes(extension)) return "{}";
-  return "·";
-}
-
-function formatRelativeTime(value) {
-  if (!value) return "日時不明";
-  const date = new Date(value);
-  if (Number.isNaN(date.getTime())) return "日時不明";
-
-  const diffMinutes = Math.max(
-    0,
-    Math.floor((Date.now() - date.getTime()) / 60000)
+const recentActivities = computed(() => {
+  if (taskLoading.value || taskError.value) return [];
+  const projects = selectedTeamProjects.value.filter(project =>
+    !selectedProjectId.value || String(project.projectId) === selectedProjectId.value
   );
-  if (diffMinutes < 1) return "たった今";
-  if (diffMinutes < 60) return `${diffMinutes}分前`;
-  if (diffMinutes < 1440) return `${Math.floor(diffMinutes / 60)}時間前`;
-  if (diffMinutes < 2880) return "昨日";
-  return new Intl.DateTimeFormat("ja-JP", {
-    month: "numeric",
-    day: "numeric"
-  }).format(date);
-}
-
-onMounted(() => {
-  loadMyTasks();
-  loadRecentFiles();
+  const ids = new Set(projects.map(project => String(project.projectId)));
+  const names = new Map(members.value.filter(m => !m.isPreview).map(m => [m.userId, m.name]));
+  const actor = id => names.get(id) || "ユーザー #" + id;
+  return [
+    ...projects.map(project => ({
+      id: project.id, type: "project", action: "プロジェクトを作成",
+      target: project.name, userName: actor(project.created_by), updatedAt: project.created_at
+    })),
+    ...teamScopedTasks.value.filter(task => (!task.project_id && !selectedProjectId.value) || ids.has(String(task.project_id))).map(task => ({
+      id: "task-" + task.id, type: "task", action: "タスクを作成",
+      target: task.title, userName: actor(task.user_id), updatedAt: task.created_at
+    })),
+    ...recentFiles.value.filter(file => String(file.teamId) === selectedTeamId.value &&
+      ids.has(String(file.projectId))).map(file => ({
+      id: "file-" + file.id, type: "file", action: "ファイルを更新",
+      target: file.name, userName: currentUser.value?.name || "自分", updatedAt: file.updatedAt
+    }))
+  ].filter(item => Number.isFinite(Date.parse(item.updatedAt)))
+    .sort((a, b) => Date.parse(b.updatedAt) - Date.parse(a.updatedAt));
 });
-
 
 // メンバー追加（画面内のみ）
 function addMember() {
@@ -910,7 +891,8 @@ function addMember() {
 
   }
 
-  members.value.push({
+  teamMembers.value.push({
+    teamId: selectedTeamId.value,
     id: `preview-${Date.now()}`,
     name: trimmedName,
     role: "プレビュー",
@@ -919,18 +901,62 @@ function addMember() {
 
 }
 
-
 // ページ移動
 function goToSchedule() {
-  router.push("/schedule");
+  openSchedule(selectedTeamId.value, selectedProjectId.value);
+}
+
+function openSchedule(teamId, projectId, taskId) {
+  router.push({ name: "schedule", query: {
+    teamId, projectId: projectId || undefined, taskId, today: "1"
+  } });
 }
 
 function goToEditor() {
   router.push("/Editor");
 }
 
-function goToCodeSharing() {
-  router.push({ name: "CodeSharing" });
+const unfinishedTasks = computed(() => myTasks.value.filter(task => task.status !== "DONE"));
+const actionDialog = ref(null);
+const actionTask = ref(null);
+const completing = ref(false);
+const saving = ref(false);
+const note = ref("");
+const actionError = ref("");
+
+watch(actionTask, task => { note.value = task?.description ?? ""; });
+
+function openAction(mode) {
+  completing.value = mode === "complete";
+  actionTask.value = null;
+  actionError.value = "";
+  actionDialog.value.showModal();
+}
+
+async function saveAction() {
+  const task = actionTask.value;
+  if (!task || saving.value) return;
+  saving.value = true;
+  actionError.value = "";
+  try {
+    await updateTask(task.teamId, task.id, {
+      title: task.title,
+      description: completing.value ? task.description : note.value || null,
+      status: completing.value ? "DONE" : task.status,
+      assignee_id: task.assignee_id
+    });
+    actionDialog.value.close();
+    await loadMyTasks();
+  } catch (error) {
+    actionError.value = error.message || "保存できませんでした。";
+  } finally {
+    saving.value = false;
+  }
+}
+
+function openTask(task) {
+  if (task.project_id) openSchedule(task.teamId, task.project_id, task.id);
+  else selectedTask.value = task;
 }
 
 function goToRegistration() {
@@ -939,7 +965,6 @@ function goToRegistration() {
     query: { mode: "add" }
   });
 }
-
 
 // ログアウト
 async function handleLogout() {
@@ -971,7 +996,6 @@ async function handleLogout() {
 
 }
 </script>
-
 
 <style scoped>
 * {
@@ -1006,10 +1030,6 @@ async function handleLogout() {
   font-size: 14px;
   text-align: left;
   overflow: hidden;
-}
-
-.home-container.communication-collapsed {
-  grid-template-columns: minmax(200px, 18%) minmax(0, 1fr) 54px;
 }
 
 button {
@@ -1053,7 +1073,6 @@ small {
   font-weight: bold;
 }
 
-
 /* 左側メニュー */
 .left-panel {
   display: flex;
@@ -1062,7 +1081,7 @@ small {
   padding: 16px 12px;
   background: #FFFFFF;
   border-right: 1px solid var(--border);
-  overflow: hidden;
+  overflow-y: auto;
 }
 
 .workspace-brand {
@@ -1088,11 +1107,15 @@ small {
 }
 
 .navigation {
+  overflow-y: auto;
+  min-height: 0;
   display: flex;
   flex-direction: column;
   gap: 5px;
   margin-top: 14px;
 }
+
+.navigation > * { flex-shrink: 0; }
 
 .nav-button {
   display: flex;
@@ -1125,35 +1148,54 @@ small {
   text-align: center;
 }
 
-.today-label {
-  padding: 0 12px 8px 46px;
-  color: var(--muted);
-  font-size: 11px;
-}
-
 .nav-divider {
   height: 1px;
   margin: 10px 0;
   background: var(--border);
 }
 
-.deadline-card {
-  display: flex;
-  flex-direction: column;
-  gap: 6px;
-  margin: 2px 4px 8px;
-  padding: 12px;
-  background: #F8FAFC;
+.deadlines {
+  margin: 4px 0;
   border: 1px solid var(--border);
   border-radius: 6px;
-  font-size: 12px;
-  cursor: pointer;
-  overflow-wrap: anywhere;
+  background: var(--surface);
+  line-height: 1.4;
 }
 
-.deadline-card:hover {
-  border-color: var(--blue);
+.deadlines h2, .deadlines p {
+  padding: 9px;
+  font-size: 13px;
 }
+
+.deadlines button {
+  display: grid;
+  width: 100%;
+  grid-template-columns: minmax(0, 1fr);
+  gap: 2px;
+  padding: 7px 9px;
+  background: transparent;
+  border: none;
+  border-top: 1px solid var(--border);
+  color: inherit;
+  font-size: 12px;
+  line-height: 1.4;
+  text-align: left;
+}
+
+.deadlines button:hover { background: #E3EFFF; }
+.deadlines button.all-tasks { color: var(--blue); text-align: center; }
+.deadline-item strong, .deadline-item .muted {
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.deadline-date {
+  display: flex;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  font-size: 11px;
+}
+.due-soon { color: #C25908; }
 
 .bottom-buttons {
   display: flex;
@@ -1168,17 +1210,15 @@ small {
   color: #f87171;
 }
 
-
 /* 中央コンテンツ */
 .center-panel {
   min-width: 0;
   min-height: 0;
   display: grid;
   grid-template-rows:
-    minmax(0, 25fr)
-    minmax(0, 19fr)
-    minmax(0, 39fr)
-    minmax(0, 17fr);
+    minmax(0, min(215px, 26dvh))
+    minmax(0, min(305px, 36dvh))
+    minmax(0, 1fr);
   gap: 10px;
   padding: 10px;
   overflow: hidden;
@@ -1252,7 +1292,6 @@ small {
   background: #0068DD;
 }
 
-
 /* 担当作業 */
 .task-summary {
   display: grid;
@@ -1306,7 +1345,6 @@ small {
   transition: width 0.3s;
 }
 
-
 /* タスク一覧 */
 .task-panel .panel-header {
   padding-bottom: 14px;
@@ -1316,7 +1354,7 @@ small {
 
 .task-list {
   min-height: 0;
-  overflow: hidden;
+  overflow-y: auto;
 }
 
 .task-row {
@@ -1376,7 +1414,6 @@ small {
   margin-top: 6px;
   margin-top: auto;
 }
-
 
 /* メンバー欄 */
 .member-count {
@@ -1602,7 +1639,6 @@ small {
   font-size: 10px;
 }
 
-
 /* 設定モーダル */
 .modal-overlay {
   position: fixed;
@@ -1635,7 +1671,6 @@ small {
   margin-top: 20px;
 }
 
-
 /* スクロールバー */
 .left-panel,
 .center-panel {
@@ -1643,15 +1678,10 @@ small {
   scrollbar-color: #CBD5E1 transparent;
 }
 
-
 /* 画面幅への対応 */
 @media (max-width: 1200px) {
   .home-container {
     grid-template-columns: 210px minmax(0, 1fr) minmax(270px, 30%);
-  }
-
-  .home-container.communication-collapsed {
-    grid-template-columns: 210px minmax(0, 1fr) 54px;
   }
 
   .center-panel {
@@ -1702,10 +1732,6 @@ small {
     min-height: 420px;
   }
 
-  .home-container.communication-collapsed {
-    grid-template-columns: 190px minmax(0, 1fr);
-  }
-
   .communication-panel.collapsed {
     min-height: 54px;
     height: 54px;
@@ -1753,5 +1779,72 @@ small {
     min-height: 54px;
     height: 54px;
   }
+}
+.member-panel, .center-panel > .panel:not(.task-panel), .settings-modal {
+  overflow-y: auto;
+}
+.settings-modal { max-height: 85dvh; }
+.member-panel > *, .team-progress-panel > *, .left-panel > :not(.navigation) { flex-shrink: 0; }
+@media (min-width: 1001px) and (max-height: 620px) {
+  .home-container { min-height: 620px; }
+  .left-panel { max-height: 100dvh; }
+  .center-panel { grid-template-rows: 155px 215px minmax(0, 1fr); }
+}
+@media (max-width: 1000px) {
+  .task-list { max-height: 420px; }
+  .team-summary { grid-template-columns: repeat(auto-fit, minmax(68px, 1fr)); }
+}
+.member-panel .team-selectors input {
+  min-width: 0;
+  width: 100%;
+  padding: 5px;
+  border: 1px solid var(--border);
+  border-radius: 5px;
+  font: inherit;
+}
+.member-panel .panel-header { flex-wrap: wrap; }
+@media (max-width: 1000px) {
+  .right-panel { height: 740px; grid-template-rows: 280px minmax(0, 1fr); }
+}
+@media (max-width: 600px) {
+  .right-panel { flex: none; }
+  .member-modal-list { grid-template-columns: 1fr; }
+}
+.my-task-actions, .project-heading {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+}
+.my-task-actions { flex-wrap: wrap; }
+.project-heading {
+  flex: 1 1 0;
+  min-width: 0;
+  white-space: nowrap;
+}
+.project-heading > * {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.project-heading small {
+  flex-shrink: 0;
+  max-width: 65%;
+  font-size: 12px;
+  font-weight: normal;
+  color: var(--muted);
+}
+.action-dialog { color: var(--text); }
+.action-dialog::backdrop { background: rgba(0, 0, 0, 0.65); }
+.action-dialog label { display: block; margin-top: 12px; }
+.action-dialog select, .action-dialog textarea {
+  display: block;
+  width: 100%;
+  margin-top: 6px;
+  padding: 8px;
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  font: inherit;
+  color: inherit;
+  background: var(--panel);
 }
 </style>

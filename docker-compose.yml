@@ -9,6 +9,7 @@ services:
     volumes:
       - ./backend:/app
       - project_storage:/var/lib/team-projects
+      - profile_images:/var/lib/profile-images
     environment:
       PORT: "8000"
       PROJECT_STORAGE_ROOT: /var/lib/team-projects
@@ -76,6 +77,7 @@ services:
 
 volumes:
   postgres_data:
+  profile_images:
   project_storage:
   code_server_workspace:
   code_server_config:

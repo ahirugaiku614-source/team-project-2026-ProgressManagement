@@ -18,6 +18,11 @@ class UserBase(BaseModel):
     name: Optional[str] = None
 
 
+class ProfileUpdate(BaseModel):
+    model_config = ConfigDict(extra="forbid", str_strip_whitespace=True)
+    name: str = Field(min_length=1, max_length=50, pattern=r"^[^\x00-\x1f\x7f]+$")
+
+
 class UserCreate(UserBase):
     firebase_uid: str
 

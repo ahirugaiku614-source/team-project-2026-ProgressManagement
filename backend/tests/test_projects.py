@@ -6,6 +6,8 @@ the actual HTTP bearer dependency and team authorization remain active.
 """
 
 import importlib
+from io import BytesIO
+from PIL import Image
 import os
 import sys
 import tempfile
@@ -116,6 +118,71 @@ class ProjectAPITests(unittest.TestCase):
         self.addCleanup(self.token_verifier.stop)
         self.client = TestClient(self.main.app, raise_server_exceptions=False)
         self.client.__enter__()
+
+    def test_avatar(self):
+        with tempfile.TemporaryDirectory() as folder, patch("app.avatars.ROOT", Path(folder)):
+            url = "/api/me/avatar"
+            view = f"/api/users/{self.member.id}/avatar"
+            version = str(uuid.uuid4())
+
+            def upload(data, mime="image/png"):
+                return self.client.put(url, params={"version": version}, content=data,
+                                       headers={**self.headers(), "Content-Type": mime})
+
+            def encoded(fmt, size=(600, 300)):
+                stream = BytesIO()
+                Image.new("RGB", size).save(stream, format=fmt)
+                return stream.getvalue()
+
+            self.assertEqual(self.request("GET", view).status_code, 204)
+            for fmt in ("JPEG", "PNG", "WEBP"):
+                result = upload(encoded(fmt), "image/" + fmt.lower())
+                self.assertEqual(result.status_code, 200, result.text[:100])
+                self.assertEqual(result.headers["X-Avatar-Version"], version)
+                with Image.open(BytesIO(result.content)) as image:
+                    self.assertEqual((image.format, image.size), ("PNG", (384, 192)))
+            self.assertEqual(upload(b"<svg/>", "image/svg+xml").status_code, 415)
+            self.assertEqual(upload(b"MZ").status_code, 422)
+            self.assertEqual(upload(encoded("JPEG")).status_code, 422)
+            self.assertEqual(upload(encoded("PNG")[:60]).status_code, 422)
+            self.assertEqual(upload(encoded("PNG", (8193, 1))).status_code, 422)
+            self.assertEqual(upload(bytes(5242881)).status_code, 413)
+            with patch("app.avatars.os.replace", side_effect=OSError):
+                self.assertEqual(upload(encoded("PNG")).status_code, 500)
+            self.assertEqual(self.request("GET", view, "outsider").status_code, 403)
+            self.assertEqual(self.request("DELETE", view, "owner").status_code, 405)
+            self.assertEqual(self.request("DELETE", url, "owner").status_code, 204)
+            self.assertEqual(self.request("GET", view, "owner").content, result.content)
+            self.assertEqual(self.request("DELETE", url).status_code, 204)
+            self.assertEqual(self.request("GET", view).status_code, 204)
+            self.assertFalse(list(Path(folder).iterdir()))
+
+    def test_profile(self):
+        url = "/api/me"
+        self.assertIsNone(self.request("GET", url).json()["name"])
+        for body in [{"name": value} for value in ("", "　 ", "a"*51, "a\0b", None)] + [
+            {"name": "X", key: value} for key, value in
+            (("id", self.owner.id), ("firebase_uid", "owner"), ("email", self.owner.email))
+        ]:
+            self.assertEqual(self.request("PATCH", url, json=body).status_code, 422)
+        self.assertIn(self.request("PATCH", url, "invalid", json={"name": "X"}).status_code, (401, 403))
+        for uid in ("member", "owner"):
+            result = self.request("PATCH", url, uid, json={"name": "　山田 A "})
+            self.assertEqual(result.json()["name"], "山田 A")
+        self.request("PATCH", url, json={"name": "B"})
+        self.db.expire_all()
+        self.assertEqual(self.request("GET", url).json()["name"], "B")
+        self.assertEqual(self.request("GET", url, "owner").json()["name"], "山田 A")
+        self.assertEqual(self.request("GET", self.url).status_code, 200)
+
+    def test_profile_first_sync(self):
+        with patch("app.firebase.auth.verify_id_token", return_value={
+            "uid": "new", "email": "new@example.com"
+        }):
+            for _ in range(2):
+                result = self.request("PATCH", "/api/me", json={"name": "New"})
+                self.assertEqual(result.json()["name"], "New")
+            self.assertEqual(self.db.query(models.User).filter_by(firebase_uid="new").count(), 1)
 
     def tearDown(self):
         self.client.__exit__(None, None, None)

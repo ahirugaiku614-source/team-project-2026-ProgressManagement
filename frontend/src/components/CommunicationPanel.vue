@@ -32,18 +32,18 @@
       <label class="project-selector">
         <span>プロジェクト</span>
         <select v-model="selectedProjectId" :disabled="!projects.length">
-          <option value="" disabled>プロジェクトを選択</option>
+          <option value="">チーム全体</option>
           <option
             v-for="project in projects"
             :key="project.id"
-            :value="String(project.id)"
+            :value="String(project.projectId)"
           >
             {{ project.teamName }} / {{ project.name }}
           </option>
         </select>
       </label>
 
-      <p class="preview-notice">
+      <p v-if="activeTab === 'chat'" class="preview-notice">
         プレビューモード・他の端末とは未同期
       </p>
 
@@ -66,7 +66,7 @@
             class="message"
           >
             <span class="message-avatar" aria-hidden="true">
-              {{ firstCharacter(message.author) }}
+              <UserAvatar :id="message.authorId">{{ firstCharacter(message.author) }}</UserAvatar>
             </span>
             <div class="message-body">
               <div class="message-meta">
@@ -108,89 +108,19 @@
         </form>
       </section>
 
-      <section
-        v-else-if="activeTab === 'members'"
-        class="tab-content secondary-content"
-        role="tabpanel"
-        aria-label="メンバー"
-      >
-        <p v-if="memberError" class="panel-error">{{ memberError }}</p>
-        <p v-else-if="!selectedProject" class="empty-state">
-          プロジェクトを選択してください。
-        </p>
-        <p v-else-if="!projectMembers.length" class="empty-state">
-          このチームのメンバー情報はありません。
-        </p>
-        <div v-else class="panel-member-list">
-          <div
-            v-for="member in projectMembers"
-            :key="member.id"
-            class="panel-member"
-          >
-            <span class="message-avatar" aria-hidden="true">
-              {{ firstCharacter(member.name) }}
-            </span>
-            <span class="member-copy">
-              <strong>{{ member.name }}</strong>
-              <small>{{ member.role }}</small>
-            </span>
-          </div>
-        </div>
-      </section>
-
-      <section
-        v-else
-        class="tab-content secondary-content files-content"
-        role="tabpanel"
-        aria-label="ファイル"
-      >
-        <div class="file-tabs" role="tablist" aria-label="ファイル表示切り替え">
-          <button type="button" :class="{ selected: fileView === 'project' }" @click="fileView = 'project'">
-            プロジェクトファイル
-          </button>
-          <button type="button" :class="{ selected: fileView === 'recent' }" @click="fileView = 'recent'">
-            最近編集したファイル
-          </button>
-        </div>
-
-        <template v-if="fileView === 'recent'">
-          <button
-            v-for="file in recentFiles"
-            :key="`${file.userId}-${file.id}`"
-            type="button"
-            class="recent-file-row"
-            @click="openRecentFile(file)"
-          >
-            <span class="file-icon">{{ fileIcon(file.name) }}</span>
-            <span>
-              <strong>{{ file.name }}</strong>
-              <small>{{ file.path || '個人ファイル' }}</small>
-            </span>
-          </button>
-          <p v-if="!recentFiles.length" class="empty-state">
-            最近編集したファイルはありません。
-          </p>
-        </template>
-
-        <template v-else>
-          <p class="empty-state">
-            プロジェクトごとのファイル一覧はコード共有画面で確認できます。
-          </p>
-        </template>
-        <button type="button" class="files-link" @click="goToCodeSharing">
-          プロジェクト一覧・コード共有を開く
-        </button>
-      </section>
+      <ActivityPanel v-else class="tab-content" role="tabpanel" :activities="activities" />
     </template>
   </aside>
 </template>
 
 <script setup>
 import { computed, nextTick, ref, watch } from 'vue'
-import { useRouter } from 'vue-router'
+import ActivityPanel from './ActivityPanel.vue'
+import UserAvatar from './UserAvatar.vue'
 
 const props = defineProps({
-  members: {
+  authorId: Number,
+  activities: {
     type: Array,
     default: () => []
   },
@@ -198,10 +128,7 @@ const props = defineProps({
     type: Array,
     default: () => []
   },
-  memberError: {
-    type: String,
-    default: ''
-  },
+
   collapsed: {
     type: Boolean,
     default: false
@@ -210,61 +137,35 @@ const props = defineProps({
     type: String,
     default: '自分'
   },
-  recentFiles: {
-    type: Array,
-    default: () => []
-  }
+
 })
 
 const emit = defineEmits(['update:collapsed'])
-const router = useRouter()
+
 const tabs = [
   { id: 'chat', label: 'チャット' },
-  { id: 'members', label: 'メンバー' },
-  { id: 'files', label: 'ファイル' }
+  { id: 'activity', label: 'アクティビティ' }
 ]
 
 const activeTab = ref('chat')
-const selectedProjectId = ref('')
+const selectedProjectId = defineModel('projectId', { type: String, required: true })
 const draft = ref('')
 const messageList = ref(null)
 const messagesByProject = ref({})
-const fileView = ref('project')
 
 const selectedProject = computed(() =>
   props.projects.find(
-    project => String(project.id) === selectedProjectId.value
+    project => String(project.projectId) === selectedProjectId.value
   ) || null
 )
 
 const messages = computed(() =>
-  selectedProjectId.value
-    ? messagesByProject.value[selectedProjectId.value] || []
+  selectedProject.value
+    ? messagesByProject.value[selectedProject.value.id] || []
     : []
 )
 
-const projectMembers = computed(() =>
-  props.members.filter(member =>
-    !member.isPreview &&
-    String(member.teamId) === String(selectedProject.value?.teamId)
-  )
-)
-
-watch(
-  () => props.projects,
-  projects => {
-    const currentProjectExists = projects.some(
-      project => String(project.id) === selectedProjectId.value
-    )
-
-    if (!currentProjectExists) {
-      selectedProjectId.value = projects.length
-        ? String(projects[0].id)
-        : ''
-    }
-  },
-  { immediate: true, deep: true }
-)
+watch(selectedProject, () => { draft.value = '' })
 
 watch(
   () => [selectedProjectId.value, messages.value.length],
@@ -297,35 +198,15 @@ function handleMessageKeydown(event) {
   }
 }
 
-function openRecentFile(file) {
-  router.push({
-    name: 'Editor',
-    query: {
-      fileId: file.id,
-      ...(file.teamId ? { teamId: file.teamId } : {}),
-      ...(file.projectId ? { projectId: file.projectId } : {})
-    }
-  })
-}
-
-function fileIcon(name) {
-  const extension = name?.split('.').pop()?.toLowerCase()
-  if (extension === 'vue') return 'V'
-  if (['js', 'ts', 'jsx', 'tsx'].includes(extension)) return 'JS'
-  if (['css', 'html'].includes(extension)) return extension.toUpperCase()
-  if (['py', 'python'].includes(extension)) return 'PY'
-  if (extension === 'json') return '{}'
-  return '·'
-}
-
 function sendMessage() {
   const text = draft.value.trim()
-  const projectId = selectedProjectId.value
+  const projectId = selectedProject.value?.id
   if (!projectId || !text) return
 
   const message = {
     id: `${Date.now()}-${Math.random()}`,
     author: props.authorName,
+    authorId: props.authorId,
     sentAt: new Date().toISOString(),
     text
   }
@@ -337,9 +218,6 @@ function sendMessage() {
   draft.value = ''
 }
 
-function goToCodeSharing() {
-  router.push({ name: 'CodeSharing' })
-}
 </script>
 
 <style scoped>
@@ -392,14 +270,13 @@ function goToCodeSharing() {
   cursor: pointer;
 }
 
-.collapse-button:hover,
-.files-link:hover {
+.collapse-button:hover {
   background: #F1F5F9;
 }
 
 .tabs {
   display: grid;
-  grid-template-columns: repeat(3, 1fr);
+  grid-template-columns: repeat(2, 1fr);
   flex-shrink: 0;
   padding: 0 12px;
   border-bottom: 1px solid var(--border);
@@ -588,129 +465,6 @@ function goToCodeSharing() {
 .send-button:disabled {
   opacity: 0.5;
   cursor: not-allowed;
-}
-
-.secondary-content {
-  overflow-y: auto;
-  padding: 8px 14px 16px;
-}
-
-.panel-error {
-  color: #f87171;
-  font-size: 12px;
-  line-height: 1.5;
-}
-
-.panel-member-list {
-  display: flex;
-  flex-direction: column;
-}
-
-.panel-member {
-  display: flex;
-  align-items: center;
-  gap: 10px;
-  padding: 10px 0;
-  border-bottom: 1px solid var(--border);
-}
-
-.member-copy {
-  display: flex;
-  flex-direction: column;
-  gap: 3px;
-  min-width: 0;
-  overflow-wrap: anywhere;
-}
-
-.member-copy strong {
-  color: var(--text);
-  font-size: 12px;
-}
-
-.member-copy small {
-  color: var(--muted);
-  font-size: 11px;
-}
-
-.files-content {
-  display: flex;
-  flex-direction: column;
-  align-items: flex-start;
-  gap: 12px;
-}
-
-.file-tabs {
-  display: grid;
-  grid-template-columns: repeat(2, minmax(0, 1fr));
-  width: 100%;
-  gap: 6px;
-}
-
-.file-tabs button {
-  min-height: 34px;
-  border: 1px solid var(--border);
-  border-radius: 5px;
-  background: #FFFFFF;
-  color: var(--muted);
-  font-size: 11px;
-}
-
-.file-tabs button.selected {
-  border-color: #087BFF;
-  background: #E3EFFF;
-  color: #087BFF;
-}
-
-.recent-file-row {
-  display: grid;
-  grid-template-columns: 30px minmax(0, 1fr);
-  align-items: center;
-  gap: 8px;
-  width: 100%;
-  padding: 8px;
-  border: 1px solid var(--border);
-  border-radius: 5px;
-  background: #F8FAFC;
-  color: var(--text);
-  text-align: left;
-}
-
-.recent-file-row span:last-child {
-  min-width: 0;
-  display: flex;
-  flex-direction: column;
-  gap: 2px;
-  overflow-wrap: anywhere;
-}
-
-.recent-file-row strong {
-  font-size: 12px;
-}
-
-.recent-file-row small {
-  color: var(--muted);
-  font-size: 10px;
-}
-
-.file-icon {
-  display: grid;
-  width: 30px;
-  height: 30px;
-  place-items: center;
-  border-radius: 5px;
-  background: #E3EFFF;
-  color: #087BFF;
-  font-size: 10px;
-  font-weight: 700;
-}
-
-.files-link {
-  padding: 8px 10px;
-  border: 1px solid var(--border);
-  border-radius: 4px;
-  background: #FFFFFF;
-  color: var(--text);
-  cursor: pointer;
 }
 
 .collapsed {

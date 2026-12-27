@@ -12,7 +12,7 @@
 
     <div v-if="activities.length" class="activity-list">
       <article
-        v-for="activity in activities.slice(0, 4)"
+        v-for="activity in activities"
         :key="activity.id"
         class="activity-row"
       >
@@ -28,7 +28,7 @@
       </article>
     </div>
     <p v-else class="activity-empty">
-      操作履歴APIは未連携です。取得可能なファイル更新情報のみ表示します。
+      表示できるアクティビティはありません。
     </p>
 
     <div v-if="showAll" class="activity-modal-overlay" @click.self="showAll = false">
@@ -150,7 +150,7 @@ function formatTime(value) {
 
 .activity-list {
   min-height: 0;
-  overflow: hidden;
+  overflow-y: auto;
   padding: 2px 12px 6px;
 }
 

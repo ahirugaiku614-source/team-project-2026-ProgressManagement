@@ -1,6 +1,6 @@
 import { auth } from '../firebase'
 
-const API_BASE_URL = (
+export const API_BASE_URL = (
   import.meta.env.VITE_API_BASE_URL ||
   'http://localhost:8000'
 ).replace(/\/+$/, '')
@@ -60,6 +60,27 @@ async function apiRequest(path, options = {}) {
 // ログインユーザーの取得
 export function getCurrentUser() {
   return apiRequest('/api/me')
+}
+
+export function validateName(value) {
+  const name = value.trim()
+  if (!name || [...name].length > 50 || /[\x00-\x1f\x7f]/.test(name)) {
+    throw new Error('名前は制御文字を除く1〜50文字で入力してください。')
+  }
+  return name
+}
+
+export async function saveName(value, uid) {
+  const name = validateName(value)
+  if (!uid || auth.currentUser?.uid !== uid) throw new Error('再ログインしてください。')
+  const user = await apiRequest('/api/me', {
+    method: 'PATCH',
+    body: JSON.stringify({ name })
+  })
+  if (user?.firebase_uid !== uid || user.name !== name || auth.currentUser?.uid !== uid) {
+    throw new Error('保存結果を確認できませんでした。')
+  }
+  return user
 }
 
 // 所属チーム一覧
